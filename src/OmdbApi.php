@@ -306,7 +306,7 @@ final class OmdbApi
      * Fetch full details for an IMDb ID.
      *
      * @param string $imdbId IMDb ID — must match `^tt\d{7,10}$` (e.g.,
-     *                       "tt0120737"); non-conforming strings fail to
+     *                       "tt0120737"); non-conforming strings return
      *                       null without dispatching
      * @return array<string, mixed>|null Details array or null on failure
      */

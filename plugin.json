@@ -12,7 +12,7 @@
             "required": false,
             "tier": "standard",
             "label": "Enable OMDb lookups",
-            "description": "Turns OMDb rating lookups on or off. Optional; default off."
+            "description": "Master on/off for OMDb enrichment. Optional; default off."
         },
         "api_key": {
             "type": "string",
@@ -20,7 +20,7 @@
             "required": true,
             "secret": true,
             "tier": "standard",
-            "label": "OMDb API Key",
+            "label": "OMDb API key",
             "description": "Your OMDb API key. The free tier allows 1,000 requests/day.",
             "link": "https://www.omdbapi.com/apikey.aspx",
             "link_text": "Get a free OMDb API key"
