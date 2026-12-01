@@ -36,7 +36,10 @@ The plugin is unsigned by design — install via the Phlix admin UI:
 4. The server downloads the manifest, validates it, runs `composer install --no-dev`,
    and stores a row in the `plugins` table. The plugin lands **disabled** by default.
 5. Enter your OMDb API key in the plugin settings (get one at [OMDb API](https://www.omdbapi.com/apikey.aspx)).
-6. Flip the toggle in the table to enable it.
+6. Turn the **Enable OMDb lookups** (`enabled`) setting on in the same dialog. It is a
+   second, separate switch and it defaults to off: while it is off the plugin performs no
+   lookups at all, even with a valid API key saved.
+7. Flip the toggle in the table to enable it.
 
 ### Runtime dependencies (host-provided)
 
