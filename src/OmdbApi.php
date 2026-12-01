@@ -34,9 +34,15 @@ use Workerman\Worker;
  * boundary): further cache-miss lookups short-circuit without touching the
  * network, so one dead key cannot turn into a retry-storm against a wall.
  * The cooldown is process-local by design — the plugin owns no cross-worker
- * store (persisting across restarts is a known follow-up); the host-side
- * `SourceRateLimiter` in phlix-server is the belt (it paces dispatch at
- * ~90s spacing for omdb), this cooldown is the braces.
+ * store (persisting across restarts is a known follow-up). The intended
+ * belt is the host-side `SourceRateLimiter` in phlix-server (which paces
+ * omdb dispatch at ~90s), but NO released phlix-server tag carries it as of
+ * this writing (measured 2026-12-01 against v1.0.0 and v1.2.0-v1.2.3: all
+ * predate its addition) — on any installed release, this cooldown is the
+ * ONLY quota guard: braces today, belt only when a belt-carrying server
+ * ships. `phlix_min_server_version` therefore stays at the value the plugin
+ * functionally needs and may only be raised to the first server tag that
+ * actually ships the belt. [phlix-omdb-008]
  *
  * ## Dependency posture (host-provided runtime)
  *
@@ -908,8 +914,10 @@ final class OmdbApi
      * boundary answers it with a bounded blocking cURL fetch; this one now
      * does too. Blocking the worker is the registered, measured posture: a
      * bounded ≤HTTP_TIMEOUT_SEC stall on a low-frequency, quota-paced
-     * enrichment call (host spacing ~90s) beats a request that can never
-     * complete.
+     * enrichment call (paced by this plugin's own cooldown; the host-side
+     * ~90s SourceRateLimiter spacing is belt code not present in any
+     * released server tag — see the class header [phlix-omdb-008]) beats a
+     * request that can never complete.
      */
     private function requiresBlockingCurl(string $url): bool
     {
