@@ -85,6 +85,17 @@ final class OmdbApi
     public const MASKED_APIKEY = '***';
 
     /**
+     * Keys below this byte length are too common inside ordinary log prose
+     * for the bare-literal second redaction pass to scrub everywhere: a 1-2
+     * char key as a plain search term shreds the whole message instead of
+     * masking the key. Such short keys are masked only where they stand as a
+     * whole token (no word character adjacent on either side); realistic
+     * keys (OMDb issues far longer) always take the full literal scrub.
+     * [phlix-omdb-023]
+     */
+    private const MIN_LITERAL_REDACT_KEY_LENGTH = 3;
+
+    /**
      * Lower-cased substrings of the envelope Error field that mean "this key
      * has spent its daily request allowance" (OMDb has shipped both the
      * "daily limit" and the "rate limit" wording).
@@ -410,17 +421,27 @@ final class OmdbApi
      * 2. The literal value of this instance's key, wherever it appears bare
      *    (a future transport diagnostic echoing the key without its
      *    parameter name would otherwise slip past pass 1). Skipped for an
-     *    empty key, which as a search term would shred every message.
+     *    empty key, which as a search term would shred every message. A key
+     *    shorter than MIN_LITERAL_REDACT_KEY_LENGTH is equally too common to
+     *    scrub literally: it is masked only at whole-token boundaries, so a
+     *    1-2 char key leaves the message intact except where the key stands
+     *    alone as a token ([phlix-omdb-023]).
      */
     private function redactSecrets(string $text): string
     {
         $masked = (string) preg_replace('/apikey=[^&\s"\'#]+/i', 'apikey=' . self::MASKED_APIKEY, $text);
 
-        if ($this->apiKey !== '') {
-            $masked = str_replace($this->apiKey, self::MASKED_APIKEY, $masked);
+        if ($this->apiKey === '') {
+            return $masked;
         }
 
-        return $masked;
+        if (strlen($this->apiKey) >= self::MIN_LITERAL_REDACT_KEY_LENGTH) {
+            return str_replace($this->apiKey, self::MASKED_APIKEY, $masked);
+        }
+
+        $boundaryPattern = '/(?<!\w)' . preg_quote($this->apiKey, '/') . '(?!\w)/';
+
+        return (string) preg_replace($boundaryPattern, self::MASKED_APIKEY, $masked);
     }
 
     /**

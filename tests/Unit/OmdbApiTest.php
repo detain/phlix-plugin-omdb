@@ -1370,6 +1370,58 @@ final class OmdbApiTest extends TestCase
     }
 
     /**
+     * [phlix-omdb-023] Min-length guard on the literal pass: a 2-char key is
+     * too common inside ordinary prose to scrub everywhere — masking every
+     * substring occurrence would shred the whole message. Short keys are
+     * masked only at whole-token boundaries; the message stays intact except
+     * where the key stands alone as a token (documented posture).
+     */
+    public function test_short_key_redaction_masks_only_whole_token_occurrences(): void
+    {
+        $api = new OmdbApi('q7', true, 0);
+        $redact = new \ReflectionMethod(OmdbApi::class, 'redactSecrets');
+        $redact->setAccessible(true);
+        /** @var string $masked */
+        $masked = $redact->invoke($api, 'failed on q7 retry, shard xq7z and 1q70 kept intact, ending q7!');
+        $expected = 'failed on ' . OmdbApi::MASKED_APIKEY . ' retry,'
+            . ' shard xq7z and 1q70 kept intact, ending ' . OmdbApi::MASKED_APIKEY . '!';
+
+        $this->assertSame($expected, $masked);
+    }
+
+    /**
+     * [phlix-omdb-023] The 1-char edge of the same posture: ordinary words
+     * that merely contain the key survive; only the bare token is masked.
+     */
+    public function test_one_char_key_redaction_leaves_message_intact_except_bare_token(): void
+    {
+        $api = new OmdbApi('x', true, 0);
+        $redact = new \ReflectionMethod(OmdbApi::class, 'redactSecrets');
+        $redact->setAccessible(true);
+        /** @var string $masked */
+        $masked = $redact->invoke($api, 'exit code for xml was x');
+
+        $this->assertSame('exit code for xml was ' . OmdbApi::MASKED_APIKEY, $masked);
+    }
+
+    /**
+     * [phlix-omdb-023] Other half of the posture: realistic keys keep the
+     * FULL literal scrub even when glued inside surrounding text — the guard
+     * must not weaken masking for any key of sane length.
+     */
+    public function test_realistic_key_redaction_keeps_full_literal_scrub(): void
+    {
+        $api = new OmdbApi(self::CANARY_KEY, true, 0);
+        $redact = new \ReflectionMethod(OmdbApi::class, 'redactSecrets');
+        $redact->setAccessible(true);
+        /** @var string $masked */
+        $masked = $redact->invoke($api, 'curl: leak{' . self::CANARY_KEY . '}end');
+
+        $this->assertStringNotContainsString(self::CANARY_KEY, $masked);
+        $this->assertSame('curl: leak{' . OmdbApi::MASKED_APIKEY . '}end', $masked);
+    }
+
+    /**
      * The request itself keeps the real key — redaction applies to log
      * surfaces only (pins test_search_includes_api_key_in_url's law).
      */
