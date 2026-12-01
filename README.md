@@ -90,6 +90,26 @@ The `composer-audit` job in `.github/workflows/test.yml` runs
 (`require` and `require-dev`) and fails the job on any security advisory; see
 the script header for the full blocking policy.
 
+## Data attribution and terms
+
+OMDb data is provided by omdbapi.com under CC BY-NC 4.0.
+
+Per the [OMDb terms of use](https://www.omdbapi.com/termsofuse.aspx), the
+metadata this plugin fetches (IMDb IDs and IMDb / Rotten Tomatoes ratings) is
+licensed [Creative Commons Attribution-NonCommercial 4.0 International
+(CC BY-NC 4.0)](https://creativecommons.org/licenses/by-nc/4.0/):
+
+- **Attribution** — OMDb-sourced content must carry the notice above.
+- **Non-commercial** — CC BY-NC 4.0 permits only non-commercial use of OMDb
+  data. Running a Phlix deployment that charges for access to, or otherwise
+  commercially exploits, OMDb-sourced ratings is outside the license unless
+  you have cleared separate commercial terms with OMDb. This plugin ships the
+  disclosure; the commercial-use decision belongs to the operator.
+- **Scope** — the CC BY-NC 4.0 term applies to the OMDb **data**, not to this
+  repository's **code**, which remains MIT-licensed (see below).
+
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MIT — see [`LICENSE`](LICENSE) — for this plugin's code. OMDb data accessed
+through it is provided by omdbapi.com under CC BY-NC 4.0 (non-commercial);
+see [Data attribution and terms](#data-attribution-and-terms) above.
