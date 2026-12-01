@@ -88,7 +88,8 @@ the Phlix metadata manager requests details for a media item:
 2. It queries OMDb's search endpoint to find matching entries — the year is
    sent as `y=`, but OMDb only documents it as a disambiguator for the
    single-title (`t=`) lookup, so search results are not guaranteed to be
-   year-filtered; callers that need a strict filter match the returned year
+   year-filtered; every returned row carries its `year` (and `type`) alongside
+   the `id` and `title`, so callers that need a strict filter match against it
 3. It fetches full details including ratings for the selected IMDb ID
 4. Ratings are returned as a `ratings` list using the `metadata_ratings.source`
    ENUM values (`imdb`, `rt`) for the host resolver to persist and aggregate

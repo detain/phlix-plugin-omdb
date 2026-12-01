@@ -286,7 +286,8 @@ final class OmdbPluginTest extends TestCase
     // -------------------------------------------------------------------------
 
     /**
-     * Consequence: search() returns properly structured results with id and title.
+     * Consequence: search() returns properly structured results with id,
+     * title, year and type.
      */
     public function test_search_returns_formatted_results(): void
     {
@@ -300,6 +301,33 @@ final class OmdbPluginTest extends TestCase
         $this->assertCount(2, $results);
         $this->assertSame('tt1375666', $results[0]['id']);
         $this->assertSame('Inception', $results[0]['title']);
+        $this->assertSame('2010', $results[0]['year']);
+        $this->assertSame('movie', $results[0]['type']);
+    }
+
+    /**
+     * [phlix-omdb-002] Pin the boundary key-set. The README (and the API
+     * layer's year-hint docblock) instruct callers to strict-filter on the
+     * returned `year`; that instruction is only true while every row
+     * MetadataSourceInterface callers receive carries id + title + year +
+     * type. Exact-shape assertions make silent re-dropping of those keys
+     * impossible to reintroduce unnoticed. The 'N/A' row is deliberate:
+     * year/type are upstream strings passed through verbatim (unlike
+     * getDetails(), the search boundary does not sentinel-sanitize).
+     */
+    public function test_search_boundary_rows_carry_id_title_year_type(): void
+    {
+        $plugin = $this->makeConfiguredPluginWithSearch([
+            ['imdb_id' => 'tt1375666', 'title' => 'Inception', 'year' => '2010', 'type' => 'movie'],
+            ['imdb_id' => 'tt0957970', 'title' => 'Inception: IMAX', 'year' => 'N/A', 'type' => 'movie'],
+        ]);
+
+        $results = $plugin->search('Inception');
+
+        $this->assertSame([
+            ['id' => 'tt1375666', 'title' => 'Inception', 'year' => '2010', 'type' => 'movie'],
+            ['id' => 'tt0957970', 'title' => 'Inception: IMAX', 'year' => 'N/A', 'type' => 'movie'],
+        ], $results);
     }
 
     /**

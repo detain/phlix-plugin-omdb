@@ -270,11 +270,18 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
     /**
      * Search OMDb for items matching a free-text query.
      *
+     * [phlix-omdb-002] Year-hint truth: OMDb documents its `y=` parameter as a
+     * disambiguator for the single-title lookup only, so search results are
+     * NOT guaranteed to be year-filtered. Every row handed back therefore
+     * carries the upstream `year` (and `type`): the interface shape allows the
+     * extra keys, and the README's "match the returned year" instruction is
+     * only satisfiable while they cross this boundary.
+     *
      * @param string $query Free-text query (e.g., a title parsed from a filename)
      * @param array<string, mixed> $options Optional hints; ONLY 'year' (int)
      *        is honored — OMDb search takes no language parameter, so a
      *        'language' hint is silently not forwarded
-     * @return list<array{id: non-empty-string, title: string, overview?: string, poster_path?: string}>
+     * @return list<array{id: non-empty-string, title: string, year: string, type: string}>
      */
     public function search(string $query, array $options = []): array
     {
@@ -295,15 +302,20 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
         $results = $api->search($query, $year);
 
         // [M-OMDB-19 minor] OmdbApi::search() is the parse boundary: rows
-        // arrive typed (imdb_id is a guaranteed non-empty string, title a
-        // string). Map directly — the old per-row is_array/is_string
-        // re-validation double-parsed what the API layer already proved.
+        // arrive typed (imdb_id is a guaranteed non-empty string; title, year
+        // and type are guaranteed strings). Map directly — the old per-row
+        // is_array/is_string re-validation double-parsed what the API layer
+        // already proved.
+        // [phlix-omdb-002] year and type cross the boundary with the row;
+        // dropping them made the documented year-filter contract unfulfillable.
         $items = [];
         foreach ($results as $result) {
-            /** @var array{id: non-empty-string, title: string} $entry */
+            /** @var array{id: non-empty-string, title: string, year: string, type: string} $entry */
             $entry = [
                 'id' => $result['imdb_id'],
                 'title' => $result['title'],
+                'year' => $result['year'],
+                'type' => $result['type'],
             ];
 
             $items[] = $entry;
