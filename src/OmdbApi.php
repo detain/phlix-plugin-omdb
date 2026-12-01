@@ -37,6 +37,19 @@ use Workerman\Worker;
  * store (persisting across restarts is a known follow-up); the host-side
  * `SourceRateLimiter` in phlix-server is the belt (it paces dispatch at
  * ~90s spacing for omdb), this cooldown is the braces.
+ *
+ * ## Dependency posture (host-provided runtime)
+ *
+ * `workerman/workerman` and `workerman/http-client` are host-provided at
+ * runtime: inside a Phlix deployment the host worker already loads them and
+ * this class resolves them from the host autoloader. The composer manifest
+ * lists both under `require-dev` by design — see [M-OMDB-13] on
+ * {@see self::getHttpClient()} for the tested-vs-run generation contract —
+ * and they must NOT move to `require` (sibling plugins keep them dev-only;
+ * lock alignment is owner-gated). Consequence: a standalone
+ * `composer install --no-dev` copy of this package outside a Phlix host
+ * cannot run, because its HTTP transport is supplied by the host, not by
+ * its own vendor tree.
  */
 final class OmdbApi
 {

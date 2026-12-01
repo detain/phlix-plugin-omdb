@@ -38,6 +38,26 @@ The plugin is unsigned by design — install via the Phlix admin UI:
 5. Enter your OMDb API key in the plugin settings (get one at [OMDb API](https://www.omdbapi.com/apikey.aspx)).
 6. Flip the toggle in the table to enable it.
 
+### Runtime dependencies (host-provided)
+
+`workerman/workerman` and `workerman/http-client` are **host-provided at
+runtime**: the Phlix server's worker already loads them, and the plugin
+resolves those classes from the host autoloader. They are listed under
+`require-dev` by design — not an oversight — so the host's pinned generations
+stay authoritative; see the `[M-OMDB-13]` library-generation contract in
+`src/OmdbApi.php` (tested against this repo's lock generation, run against the
+host's). Do **not** move them to `require`: the sibling metadata plugins keep
+them dev-only, and aligning the lock with the host generation is an
+owner-gated change.
+
+Consequence: because the install above runs `composer install --no-dev`, the
+plugin's own vendor tree ships no HTTP client — that is expected inside a
+Phlix host. A **standalone `--no-dev` copy of this package outside a Phlix
+host cannot run**: the async transport it needs is supplied by the host, not
+by its own install. For local development and tests, run a full
+`composer install` (dev dependencies included) as shown in
+[Running tests locally](#running-tests-locally).
+
 ## Settings
 
 `plugin.json` is the canonical source for these settings; each label and
