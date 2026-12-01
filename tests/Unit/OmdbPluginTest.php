@@ -1087,6 +1087,107 @@ final class OmdbPluginTest extends TestCase
         }
     }
 
+    /**
+     * [phlix-omdb-011] Consequence: C0/C1 control bytes and DEL are stripped
+     * from every emitted field while the newline family (tab, LF, CR) is
+     * kept. The strip runs BEFORE the sentinel gate, so a control-smuggled
+     * 'N/A' variant ("\x1Bn/a", "N/A\x7F") maps to '' instead of reaching
+     * host persistence with escape sequences shielding the sentinel.
+     */
+    public function test_text_field_strips_control_bytes_but_keeps_tab_and_newline(): void
+    {
+        $details = [
+            'Response' => 'True',
+            'imdbRating' => 'N/A',
+            'Ratings' => [],
+            'Title' => "In\x1B[31mception\x00",
+            'Genre' => "Dra\x07ma\x7F",
+            'Awards' => "Won\xC2\x85Oscars",
+            'Plot' => "Line1\nLine2\tTabbed\rReturn",
+            'Country' => "\x1Bn/a",
+            'Rated' => "N/A\x7F",
+        ];
+
+        $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
+
+        $this->assertSame('In[31mception', $result['title']);
+        $this->assertSame('Drama', $result['genre']);
+        $this->assertSame('WonOscars', $result['awards']);
+        $this->assertSame("Line1\nLine2\tTabbed\rReturn", $result['plot']);
+        $this->assertSame('', $result['country']);
+        $this->assertSame('', $result['rated']);
+    }
+
+    /**
+     * [phlix-omdb-011] Consequence: a hostile 3 MiB value emerges bounded to
+     * the documented MAX_FIELD_BYTES cap (a megabyte-scale string can never
+     * reach host persistence or a UI through textField()).
+     */
+    public function test_text_field_caps_megabyte_values_to_the_documented_bound(): void
+    {
+        $details = [
+            'Response' => 'True',
+            'imdbRating' => 'N/A',
+            'Ratings' => [],
+            'Title' => 'Inception',
+            'Plot' => str_repeat('a', 3 * 1024 * 1024),
+        ];
+
+        $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
+
+        $this->assertSame(16384, strlen($result['plot']));
+        $this->assertSame('Inception', $result['title']);
+    }
+
+    /**
+     * [phlix-omdb-011] Consequence: the byte cap never splits a multi-byte
+     * UTF-8 character — a cap landing mid-sequence drops the dangling
+     * fragment so the emitted string stays valid UTF-8 (the host
+     * json_encodes these fields, and json_encode rejects malformed input).
+     */
+    public function test_text_field_cap_never_splits_a_multibyte_character(): void
+    {
+        $character = "\u{6F22}"; // 3-byte UTF-8 sequence
+        $this->assertSame(3, strlen($character));
+
+        $details = [
+            'Response' => 'True',
+            'Title' => 'Inception',
+            'imdbRating' => 'N/A',
+            'Ratings' => [],
+            'Plot' => str_repeat($character, 6000), // 18000 bytes; cap cuts mid-char
+        ];
+
+        $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
+
+        // 16384 = 5461 full characters + 1 dangling lead byte -> dropped.
+        $this->assertSame(str_repeat($character, 5461), $result['plot']);
+        $this->assertSame(16383, strlen($result['plot']));
+        $this->assertNotFalse(json_encode($result['plot']), 'capped field must stay valid UTF-8');
+    }
+
+    /**
+     * [phlix-omdb-011] Consequence: the cap is purely a bound — a genuine
+     * multi-kilobyte field below MAX_FIELD_BYTES passes through byte-
+     * identical, untouched.
+     */
+    public function test_text_field_leaves_values_below_the_cap_byte_identical(): void
+    {
+        $awards = str_repeat('Won an award. ', 1170); // 16380 bytes, under the 16384 cap
+
+        $details = [
+            'Response' => 'True',
+            'Title' => 'Inception',
+            'imdbRating' => 'N/A',
+            'Ratings' => [],
+            'Awards' => $awards,
+        ];
+
+        $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
+
+        $this->assertSame($awards, $result['awards']);
+    }
+
     // -------------------------------------------------------------------------
     // W-min75-omdb minors: configure() transport law, poster scheme gate
     // -------------------------------------------------------------------------

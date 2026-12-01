@@ -144,6 +144,70 @@ final class OmdbApiTest extends TestCase
     }
 
     /**
+     * [phlix-omdb-022] Consequence: first-valid-wins — duplicate source rows
+     * keep the FIRST valid score; a later row (good or junk) can never
+     * clobber the settled value.
+     */
+    public function test_extract_ratings_duplicate_source_rows_keep_the_first_valid_score(): void
+    {
+        $details = [
+            'imdbRating' => 'N/A',
+            'Ratings' => [
+                ['Source' => 'Rotten Tomatoes', 'Value' => '95%'],
+                ['Source' => 'Rotten Tomatoes', 'Value' => '10%'],
+                ['Source' => 'Metacritic', 'Value' => '72/100'],
+                ['Source' => 'Metacritic', 'Value' => '20/100'],
+            ],
+        ];
+
+        $ratings = OmdbApi::extractRatings($details);
+
+        $this->assertSame(9.5, $ratings['rotten_tomatoes']);
+        $this->assertSame(7.2, $ratings['metascore']);
+    }
+
+    /**
+     * [phlix-omdb-022] Consequence: a junk row neither clobbers an earlier
+     * valid score (the old unconditional overwrite turned '95%' + 'junk'
+     * into null) nor blocks a later valid one ('N/A' first still yields the
+     * second row's score).
+     */
+    public function test_extract_ratings_junk_rows_cannot_clobber_or_prevent_a_valid_score(): void
+    {
+        $after = OmdbApi::extractRatings([
+            'imdbRating' => 'N/A',
+            'Ratings' => [
+                ['Source' => 'Rotten Tomatoes', 'Value' => '95%'],
+                ['Source' => 'Rotten Tomatoes', 'Value' => 'junk'],
+                ['Source' => 'Metacritic', 'Value' => '72/100'],
+                ['Source' => 'Metacritic', 'Value' => 'N/A'],
+            ],
+        ]);
+        $this->assertSame(9.5, $after['rotten_tomatoes'], 'junk row must not clobber the earlier good RT score');
+        $this->assertSame(7.2, $after['metascore'], 'N/A row must not clobber the earlier good Metacritic score');
+
+        $before = OmdbApi::extractRatings([
+            'imdbRating' => 'N/A',
+            'Ratings' => [
+                ['Source' => 'Rotten Tomatoes', 'Value' => 'N/A'],
+                ['Source' => 'Rotten Tomatoes', 'Value' => '88%'],
+                ['Source' => 'Metacritic', 'Value' => 'garbage'],
+                ['Source' => 'Metacritic', 'Value' => '50/100'],
+            ],
+        ]);
+        $this->assertSame(
+            8.8,
+            $before['rotten_tomatoes'],
+            'junk first row must not lock out the later valid RT score'
+        );
+        $this->assertSame(
+            5.0,
+            $before['metascore'],
+            'garbage first row must not lock out the later valid Metacritic score'
+        );
+    }
+
+    /**
      * Consequence: the OMDb endpoint is HTTPS, never plaintext http.
      */
     public function test_api_base_is_https(): void
@@ -255,6 +319,35 @@ final class OmdbApiTest extends TestCase
 
         $this->assertCount(1, $result);
         $this->assertSame('tt0816692', $result[0]['imdb_id']);
+    }
+
+    /**
+     * [phlix-omdb-024] Consequence: the 'N/A' imdbID sentinel (OMDb's "no id"
+     * marker, folded case/whitespace like textField()'s sentinel) is dropped
+     * alongside '' — such a row can never round-trip through getByImdbId().
+     * Year/type carrying 'N/A' stay verbatim passthrough (that asymmetry is
+     * pinned by the boundary key-set test); only the unusable KEY rows go.
+     */
+    public function test_search_drops_rows_with_na_imdb_id_sentinel(): void
+    {
+        $data = [
+            'Response' => 'True',
+            'Search' => [
+                ['imdbID' => 'N/A', 'Title' => 'Orphan Row', 'Year' => '2020', 'Type' => 'movie'],
+                ['imdbID' => ' n/a ', 'Title' => 'Folded Orphan', 'Year' => '2021', 'Type' => 'movie'],
+                ['imdbID' => 'tt1375666', 'Title' => 'Inception', 'Year' => 'N/A', 'Type' => 'movie'],
+                ['imdbID' => 'tt0957970', 'Title' => 'Inception: IMAX', 'Year' => '2010', 'Type' => 'N/A'],
+            ],
+        ];
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $data);
+
+        $result = $api->search('Inception');
+
+        $this->assertCount(2, $result);
+        $this->assertSame('tt1375666', $result[0]['imdb_id']);
+        $this->assertSame('N/A', $result[0]['year'], 'year stays verbatim passthrough');
+        $this->assertSame('tt0957970', $result[1]['imdb_id']);
+        $this->assertSame('N/A', $result[1]['type'], 'type stays verbatim passthrough');
     }
 
     public function test_search_handles_year_parameter(): void

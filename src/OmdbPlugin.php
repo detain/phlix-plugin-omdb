@@ -82,6 +82,29 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
     ];
 
     /**
+     * [phlix-omdb-011] Hard byte cap for every textField() output. Genuine
+     * OMDb payloads are kilobytes at most (a full plot, a long awards
+     * rollup); a hostile or proxied body pushing megabyte strings toward
+     * host persistence/UI can only ever be junk, so the value is truncated
+     * to this bound after control sanitisation. The API transport already
+     * caps whole responses; this caps one decoded field even when the rest
+     * of the envelope looked sane.
+     */
+    private const MAX_FIELD_BYTES = 16384;
+
+    /**
+     * [phlix-omdb-011] Bytes textField() strips from upstream values:
+     * every C0 control except the newline family we keep (\t, \n, \r),
+     * DEL (0x7F), and the C1 range (U+0080-U+009F) in its canonical UTF-8
+     * encoding (\xC2\x80-\x9F). The two byte classes never collide with
+     * well-formed multi-byte sequences — C0/DEL bytes are impossible inside
+     * valid UTF-8 and \xC2[\x80-\x9F] matches only whole C1 characters — so
+     * the pass is byte-level safe and tolerates already-malformed input
+     * without corrupting it further.
+     */
+    private const CONTROL_BYTE_PATTERN = '/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]|\xC2[\x80-\x9F]/';
+
+    /**
      * Whether {@see $api} was constructed by {@see ensureApi()} (true) or
      * injected by the caller through the constructor (false). configure()
      * discards only self-built transports — injected clients are the
@@ -412,16 +435,71 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
      * genuine string that merely contains 'n/a' ('Drama, N/A', 'N/A.')
      * passes through byte-identical, untrimmed.
      *
+     * [phlix-omdb-011] Before the sentinel gate, every value is stripped of
+     * C0/C1 control bytes and DEL (tab/newline/carriage-return kept — see
+     * CONTROL_BYTE_PATTERN), so a smuggled control cannot shield an 'N/A'
+     * from the gate and escape sequences never reach persistence or a UI.
+     * After the gate the result is byte-capped at MAX_FIELD_BYTES; a cap
+     * landing inside a multi-byte character drops the dangling fragment so
+     * the emitted string is never broken UTF-8 (the host json_encodes it).
+     *
      * @param array<string, mixed> $details
      */
     private static function textField(array $details, string $key): string
     {
         $value = $details[$key] ?? '';
-        if (!is_string($value) || strcasecmp(trim($value), 'N/A') === 0) {
+        if (!is_string($value)) {
             return '';
         }
 
-        return $value;
+        $stripped = preg_replace(self::CONTROL_BYTE_PATTERN, '', $value);
+        if (!is_string($stripped)) {
+            // PCRE failure only happens on engine-level error; a field we
+            // cannot sanitize is exactly the junk this gate exists to stop.
+            return '';
+        }
+
+        if (strcasecmp(trim($stripped), 'N/A') === 0) {
+            return '';
+        }
+
+        return self::capField($stripped);
+    }
+
+    /**
+     * [phlix-omdb-011] Truncate to MAX_FIELD_BYTES without splitting a
+     * UTF-8 sequence. If the cut lands mid-character the whole dangling
+     * fragment (lead byte + partial continuations, at most 4 bytes) is
+     * dropped; input that was already malformed is left as the control
+     * pass found it — the cap only guarantees the bound, not validity.
+     */
+    private static function capField(string $value): string
+    {
+        if (strlen($value) <= self::MAX_FIELD_BYTES) {
+            return $value;
+        }
+
+        $cut = substr($value, 0, self::MAX_FIELD_BYTES);
+
+        $trailing = 0;
+        while ($trailing < 3 && (ord($cut[strlen($cut) - 1 - $trailing]) & 0xC0) === 0x80) {
+            $trailing++;
+        }
+
+        $lead = ord($cut[strlen($cut) - 1 - $trailing]);
+        if ($lead >= 0xC2 && $lead <= 0xF4) {
+            // Valid lead byte: does it own as many continuations as it needs?
+            $sequenceLength = match (true) {
+                $lead >= 0xF0 => 4,
+                $lead >= 0xE0 => 3,
+                default => 2,
+            };
+            if ($trailing + 1 < $sequenceLength) {
+                $cut = substr($cut, 0, strlen($cut) - ($trailing + 1));
+            }
+        }
+
+        return $cut;
     }
 
     /**

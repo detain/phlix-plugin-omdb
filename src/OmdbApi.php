@@ -287,7 +287,12 @@ final class OmdbApi
             }
 
             $imdbId = (is_string($result['imdbID'] ?? null) ? $result['imdbID'] : '');
-            if ($imdbId === '') {
+            // [phlix-omdb-024] OMDb emits the 'N/A' sentinel in imdbID for
+            // rows with no id (same folded sentinel idiom as textField()).
+            // Unlike the passthrough year/type display strings, imdb_id is
+            // the fetch key callers hand back to getByImdbId() — an 'N/A'
+            // row can never round-trip, so it is dropped, not surfaced.
+            if ($imdbId === '' || strcasecmp(trim($imdbId), 'N/A') === 0) {
                 continue;
             }
 
@@ -364,7 +369,11 @@ final class OmdbApi
             $imdb = self::boundScore((float) $imdbRating);
         }
 
-        // Extract ratings from the Ratings array
+        // Extract ratings from the Ratings array.
+        // [phlix-omdb-022] First-valid-wins: the first row for a source that
+        // parses to a real score settles it; later rows for the same source
+        // (junk values, out-of-range parse results, or a duplicate good row
+        // from a proxied/stitched body) never clobber the settled score.
         $ratings = ($details['Ratings'] ?? null);
         if (is_array($ratings)) {
             foreach ($ratings as $rating) {
@@ -375,11 +384,12 @@ final class OmdbApi
                 $source = (is_string($rating['Source'] ?? null) ? $rating['Source'] : '');
                 $value = (is_string($rating['Value'] ?? null) ? $rating['Value'] : '');
 
-                if ($source === 'Rotten Tomatoes' && $value !== 'N/A') {
-                    // RT returns "95%" format
+                if ($source === 'Rotten Tomatoes' && $rottenTomatoes === null) {
+                    // RT returns "95%" format; 'N/A'/junk parse to null and
+                    // leave the slot open for a later valid row.
                     $rottenTomatoes = self::parsePercentage($value);
-                } elseif ($source === 'Metacritic' && $value !== 'N/A') {
-                    // Metascore returns "72/100" format
+                } elseif ($source === 'Metacritic' && $metascore === null) {
+                    // Metascore returns "72/100" format.
                     $metascore = self::parseFraction($value);
                 }
             }
