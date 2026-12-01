@@ -508,7 +508,7 @@ final class OmdbPluginTest extends TestCase
         // and onEnable's own wire step already logs through it.
         $this->assertSame($logger, (new \ReflectionProperty(OmdbPlugin::class, 'logger'))->getValue($plugin));
         $this->assertSame(
-            [[OmdbPlugin::TLS_VERIFICATION_DISABLED_WARNING, []]],
+            [[\Psr\Log\LogLevel::WARNING, OmdbPlugin::TLS_VERIFICATION_DISABLED_WARNING, []]],
             $logger->records,
             'the TLS opt-out warning must reach the container-resolved logger',
         );
@@ -1291,7 +1291,7 @@ final class OmdbPluginTest extends TestCase
         $plugin->configure(['enabled' => true, 'api_key' => 'k', 'cache_ttl_seconds' => 'not-a-number']);
 
         $this->assertCount(1, $logger->records);
-        [$message, $context] = $logger->records[0];
+        [, $message, $context] = $logger->records[0];
         $this->assertSame('OMDb ignored settings with the wrong value type and used the defaults instead; correct these settings in the OMDb plugin configuration', $message);
         $this->assertSame(['cache_ttl_seconds'], $context['keys']);
         $this->assertStringNotContainsString('not-a-number', serialize($context));

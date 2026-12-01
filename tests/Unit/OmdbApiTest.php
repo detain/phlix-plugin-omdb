@@ -1072,7 +1072,7 @@ final class OmdbApiTest extends TestCase
 
         $this->assertNull($result);
         $this->assertCount(1, $logger->records);
-        [$message, $context] = $logger->records[0];
+        [, $message, $context] = $logger->records[0];
         $this->assertSame('OMDb HTTP error', $message);
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
     }
@@ -1089,7 +1089,7 @@ final class OmdbApiTest extends TestCase
         $this->injectClient($api, OmdbFakeHttpClient::withBody('42'));
 
         $this->assertNull($api->getByImdbId('tt1375666'));
-        $this->assertSame('OMDb HTTP error', $logger->records[0][0]);
+        $this->assertSame('OMDb HTTP error', $logger->records[0][1]);
     }
 
     /**
@@ -1123,7 +1123,7 @@ final class OmdbApiTest extends TestCase
         $this->injectClient($api, OmdbFakeHttpClient::withBody($big));
 
         $this->assertNull($api->getByImdbId('tt1375666'));
-        $this->assertSame('OMDb HTTP error', $logger->records[0][0]);
+        $this->assertSame('OMDb HTTP error', $logger->records[0][1]);
     }
 
     /**
@@ -1162,7 +1162,7 @@ final class OmdbApiTest extends TestCase
         }
 
         $this->assertNull($result);
-        $this->assertSame('OMDb HTTP error', $logger->records[0][0]);
+        $this->assertSame('OMDb HTTP error', $logger->records[0][1]);
     }
 
     /**
@@ -1285,7 +1285,7 @@ final class OmdbApiTest extends TestCase
 
         $this->assertSame([], $results);
         $this->assertCount(1, $logger->records);
-        [$message, $context] = $logger->records[0];
+        [, $message, $context] = $logger->records[0];
         $this->assertSame('OMDb HTTP error', $message);
         $this->assertStringNotContainsString(self::CANARY_KEY, (string) $context['url']);
         $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
@@ -1307,7 +1307,7 @@ final class OmdbApiTest extends TestCase
 
         $this->assertNull($details);
         $this->assertCount(1, $logger->records);
-        [, $context] = $logger->records[0];
+        [, , $context] = $logger->records[0];
         $this->assertStringNotContainsString(self::CANARY_KEY, (string) $context['url']);
         $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
         $this->assertStringContainsString('i=tt0120737', (string) $context['url']);
@@ -1327,7 +1327,7 @@ final class OmdbApiTest extends TestCase
         $api->search('Batman');
 
         $this->assertCount(1, $logger->records);
-        [, $context] = $logger->records[0];
+        [, , $context] = $logger->records[0];
         $error = (string) $context['error'];
         $this->assertStringNotContainsString(self::CANARY_KEY, $error);
         $this->assertStringContainsString('timed out after 10 seconds', $error);
@@ -1457,7 +1457,7 @@ final class OmdbApiTest extends TestCase
 
         $this->assertNull($details);
         $this->assertCount(1, $logger->records);
-        [$message, $context] = $logger->records[0];
+        [, $message, $context] = $logger->records[0];
         $this->assertStringContainsString('over its daily limit', $message);
         $this->assertArrayHasKey('cooldown_seconds', $context);
         // C1 custody law applies to every sink, including the new one.
@@ -1673,7 +1673,7 @@ final class OmdbApiTest extends TestCase
         $api->getByImdbId('tt0816692');
 
         $this->assertCount(2, $logger->records);
-        $this->assertStringContainsString('suppressed', $logger->records[1][0]);
+        $this->assertStringContainsString('suppressed', $logger->records[1][1]);
         $this->assertStringNotContainsString(self::CANARY_KEY, (string) json_encode($logger->records));
     }
 
@@ -1989,7 +1989,7 @@ final class OmdbApiTest extends TestCase
         $this->assertNull($api->getByImdbId('tt0120737'));
 
         $this->assertCount(1, $logger->records);
-        [$message, $context] = $logger->records[0];
+        [, $message, $context] = $logger->records[0];
         $this->assertSame('OMDb request timed out: the HTTP transport never responded, so the lookup returned no result; check outbound network access to omdbapi.com', $message);
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
         $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
@@ -2009,7 +2009,7 @@ final class OmdbApiTest extends TestCase
         $api->search('Batman');
 
         $this->assertCount(1, $logger->records);
-        [, $context] = $logger->records[0];
+        [, , $context] = $logger->records[0];
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
         $this->assertStringContainsString(OmdbApi::MASKED_APIKEY, (string) $context['error']);
         $this->assertStringContainsString('without a parameter name', (string) $context['error']);

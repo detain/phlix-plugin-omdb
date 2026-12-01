@@ -14,16 +14,17 @@ namespace Phlix\Plugins\Metadata\Omdb\Tests\Support;
 use Psr\Log\AbstractLogger;
 
 /**
- * Records every message and context array passed to it, so tests can assert
- * that no secret substring reaches a log sink.
+ * Records the level, message, and context array of every call passed to it,
+ * so tests can assert both that no secret substring reaches a log sink and
+ * which severity channel a diagnostic used.
  */
 final class OmdbCapturingLogger extends AbstractLogger
 {
-    /** @var list<array{string, array<string, mixed>}> */
+    /** @var list<array{string, string, array<string, mixed>}> */
     public array $records = [];
 
     public function log($level, $message, array $context = []): void
     {
-        $this->records[] = [(string) $message, $context];
+        $this->records[] = [(string) $level, (string) $message, $context];
     }
 }
