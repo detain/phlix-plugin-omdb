@@ -1031,24 +1031,43 @@ final class OmdbApiTest extends TestCase
     /**
      * Test that cache is NOT used when cache entry is expired.
      * This exercises the cache TTL expiration path.
+     *
+     * [phlix-omdb-034] The expiry is reached through the stale-`_cached_at`
+     * injection idiom already used by the eviction test — rewriting the
+     * stored stamp beyond the TTL window on the same monotonic clock the
+     * class itself reads — instead of a 1.2 s wall-clock usleep. Same law
+     * pinned, deterministically, without burning suite time.
      */
     public function test_http_get_json_does_not_use_expired_cache(): void
     {
         $callCount = 0;
         $data = ['Response' => 'True', 'Title' => 'Inception', 'imdbRating' => '8.8'];
 
-        // Create API with cacheTtlSeconds = 1 (1 second TTL)
-        $api = new OmdbApi('key', true, 1, null, static function (string $url) use (&$callCount, $data): ?array {
+        // Production-shaped TTL; staleness is injected, not waited out.
+        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$callCount, $data): ?array {
             $callCount++;
             return $data;
         });
+        // Both dispatches land in one tick now, so the rate-limit seam must
+        // be the no-op the double-dispatch tests already use.
+        $this->neutralizeRateLimitSleep($api);
 
         // First call - populates cache
         $api->getByImdbId('tt1375666');
         $this->assertSame(1, $callCount);
 
-        // Wait for cache to expire
-        usleep(1_200_000); // 1.2 seconds
+        // Retire the entry by stamp: older than the TTL window on the
+        // class's own clock (idiom from
+        // test_expired_entries_are_pruned_when_a_new_response_is_cached).
+        $clock = new \ReflectionMethod(OmdbApi::class, 'clock');
+        $clock->setAccessible(true);
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+        $entries = $cache->getValue($api);
+        $key = array_key_first($entries);
+        $this->assertIsString($key, 'the first call must have populated the cache');
+        $entries[$key]['_cached_at'] = $clock->invoke($api) - 3610.0;
+        $cache->setValue($api, $entries);
 
         // Second call - cache should be expired, jsonFetcher called again
         $api->getByImdbId('tt1375666');
@@ -1090,6 +1109,89 @@ final class OmdbApiTest extends TestCase
 
         $this->assertNull($api->getByImdbId('tt1375666'));
         $this->assertSame('OMDb HTTP error', $logger->records[0][1]);
+    }
+
+    /**
+     * [phlix-omdb-035] Depth-guard pin, async transport: a plausible success
+     * envelope whose document nests 17 levels must be refused by the
+     * json_decode depth cap (16) — measured: 15 total levels decode, 16 and
+     * deeper throw — and routed through the redacted 'OMDb HTTP error' sink,
+     * never admitted, key never leaked into the log context. The 15-level
+     * control of the identical envelope shape proves the refusal is the
+     * depth guard and not the body's shape.
+     */
+    public function test_depth_guard_refuses_17_level_json_on_the_async_arm(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
+        $this->injectClient($api, OmdbFakeHttpClient::withBody($this->nestedJsonBody(17)));
+
+        $this->assertNull($api->getByImdbId('tt1375666'), 'the 17-level vector must not be admitted');
+        $this->assertCount(1, $logger->records);
+        [, $message, $context] = $logger->records[0];
+        $this->assertSame('OMDb HTTP error', $message);
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
+
+        $calmLogger = new OmdbCapturingLogger();
+        $calm = new OmdbApi(self::CANARY_KEY, true, 0, $calmLogger);
+        $this->injectClient($calm, OmdbFakeHttpClient::withBody($this->nestedJsonBody(15)));
+
+        $result = $calm->getByImdbId('tt1375666');
+        $this->assertIsArray($result, 'the 15-level control must decode and admit');
+        $this->assertSame('Inception', $result['Title']);
+        $this->assertCount(0, $calmLogger->records, 'a legal-depth document must not reach the sink');
+    }
+
+    /**
+     * [phlix-omdb-035] Depth-guard pin, blocking cURL transport (the
+     * PG-194 Swoole reroute): the same 17-level vector must be refused by
+     * the identical cap on this arm — the two decodes are separate sites,
+     * so each needs its own conviction — reaching the same redacted sink.
+     */
+    public function test_depth_guard_refuses_17_level_json_on_the_curl_arm(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
+
+        $body = $this->nestedJsonBody(17);
+        $curlUrl = null;
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static function (string $url) use (&$curlUrl, $body): array {
+            $curlUrl = $url;
+
+            return ['body' => $body, 'error' => ''];
+        });
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'), 'the 17-level vector must not be admitted');
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertNotNull($curlUrl, 'the cURL arm must have been the transport that ran');
+        $this->assertCount(1, $logger->records);
+        [, $message, $context] = $logger->records[0];
+        $this->assertSame('OMDb HTTP error', $message);
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
+
+        $calmBody = $this->nestedJsonBody(15);
+        $calmLogger = new OmdbCapturingLogger();
+        $calm = new OmdbApi(self::CANARY_KEY, true, 0, $calmLogger);
+        $seam->setValue($calm, static fn(string $url): array => ['body' => $calmBody, 'error' => '']);
+
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $result = $calm->getByImdbId('tt1375666');
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertIsArray($result, 'the 15-level control must decode and admit');
+        $this->assertSame('Inception', $result['Title']);
+        $this->assertCount(0, $calmLogger->records, 'a legal-depth document must not reach the sink');
     }
 
     /**
@@ -1740,6 +1842,22 @@ final class OmdbApiTest extends TestCase
         $sleep->setAccessible(true);
         $sleep->setValue($api, static function (float $seconds): void {
         });
+    }
+
+    /**
+     * [phlix-omdb-035] A success-shaped OMDb envelope whose whole document
+     * nests exactly $totalLevels deep (the envelope object is level 1).
+     * Legal against the decoder's depth-16 cap at 15, convicted at 16 and
+     * deeper — the boundary the transport depth-guard pins assert.
+     */
+    private function nestedJsonBody(int $totalLevels): string
+    {
+        $nest = str_repeat('[', $totalLevels - 1) . '1' . str_repeat(']', $totalLevels - 1);
+        $body = '{"Response":"True","Title":"Inception","deep":' . $nest . '}';
+        // Sanity: the vector is well-formed JSON that merely nests too deep.
+        $this->assertIsArray(json_decode($body, true, 512));
+
+        return $body;
     }
 
     /**
