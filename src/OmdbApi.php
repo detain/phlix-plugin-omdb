@@ -238,6 +238,15 @@ final class OmdbApi
      * year-filtered, so callers needing a strict filter must match the
      * returned `year` field themselves.
      *
+     * [phlix-omdb-026] Page-1-only truth: OMDb paginates `s=` responses and
+     * this call builds no page parameter, so the list returned is the FIRST
+     * PAGE only (typically 10-20 entries) — a common title can have hundreds
+     * of upstream matches and the remainder are never seen here. The result
+     * is a first-page shortlist, not a complete result set. Accepting a page
+     * hint through this interface is a behavior extension deliberately
+     * deferred (it changes the public signature); until then callers needing
+     * deeper pages cannot get them through this class.
+     *
      * @param string $title Title to search for
      * @param int|null $year Optional release year, sent as a hint (see above)
      * @return list<array{imdb_id: non-empty-string, title: string, year: string, type: string}>
@@ -1039,6 +1048,18 @@ final class OmdbApi
 
     /**
      * Enforce rate limiting by sleeping if needed.
+     *
+     * [phlix-omdb-025] Best-effort, per-instance pacing — NOT quota
+     * protection: the 0.25s floor is measured against THIS object's last
+     * dispatch ({@see self::$lastRequestTimestamp}) alone. Other worker
+     * processes, sibling client instances, and any out-of-band script using
+     * the same API key run uncoordinated — N workers multiply the effective
+     * call rate, while OMDb's daily allowance is one shared budget across
+     * every client of the key. A cross-worker shared budget is a host-side
+     * concern (deferred); what this pacing does buy is protection against a
+     * single instance bursting itself, and the daily-limit cooldown
+     * ({@see armOverLimitCooldown()}) is the reactive backstop that catches
+     * the overshoot this cannot prevent.
      */
     private function enforceRateLimit(): void
     {

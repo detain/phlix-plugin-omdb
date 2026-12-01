@@ -12,11 +12,11 @@ owns writing ratings and Phlix's rating aggregation.
 
 ## Features
 
-- **IMDb ID resolution** — search by title (with an optional release-year hint) to resolve the canonical IMDb ID
+- **IMDb ID resolution** — search by title (with an optional release-year hint) to resolve the canonical IMDb ID. OMDb paginates its search results and this plugin reads page 1 only, so the returned list is a first-page shortlist (~10-20 entries), not the complete match set — a common title can have many more matches upstream
 - **Multi-source ratings** — captures IMDb and Rotten Tomatoes scores
 - **Async HTTP** — HTTPS-only Workerman client, with a bounded blocking-cURL
   fallback for event loops (Swoole) where async TLS reads cannot complete
-- **Rate limiting** — fixed minimum spacing between calls (0.25s), plus an automatic pause until the next UTC midnight once OMDb reports that your API key has used up its daily request allowance; the interval is not a setting
+- **Rate limiting** — fixed minimum spacing between calls (0.25s), plus an automatic pause until the next UTC midnight once OMDb reports that your API key has used up its daily request allowance; the interval is not a setting. Note the pacing is **per-instance and best-effort**: each client instance paces only its own dispatches, so N worker processes — and any script using the same key out-of-band — share one daily budget without coordination. Treat the 0.25s spacing as burst protection within a single instance, not quota enforcement across the key
 - **Response caching** — configurable in-memory cache TTL to reduce API calls (`0` disables the cache; capped at 30 days)
 - **TLS verification toggle** — advanced escape hatch that disables certificate checking. OMDb authenticates with your key in the URL **query string**, so unverified TLS lets an intercepting hop harvest the API key. Keep it on; use off only when debugging behind a proxy you control
 - **Pure read** — `getDetails()` fetches and shapes data only; `onEnable()` does no network or DB I/O and never throws on a missing key
