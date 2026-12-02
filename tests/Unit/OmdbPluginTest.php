@@ -534,6 +534,68 @@ final class OmdbPluginTest extends TestCase
         $this->assertSame(2, $fetches, 'first read after onDisable must refetch');
     }
 
+    /**
+     * [S-omdb-11 r1 / OMB-15 extended] Zero residency covers the STAGED CARRY:
+     * configure() snapshots a discarded transport's whole validated cache into
+     * pendingCarry, so a disable landing inside that window must drop it too —
+     * otherwise the next build after a re-enable primes the smuggled material
+     * back in, violating the law OmdbApi::clearCache() states (a disable must
+     * leave zero response material resident and the next read free to refetch).
+     * Pins the full sequence: warm read fills the real cache slot for the id
+     * (so a surviving carry WOULD serve the post-disable read from cache),
+     * key change stages the carry, onDisable clears it, the replacement client
+     * starts empty and refetches upstream.
+     */
+    public function test_onDisable_drops_a_staged_carry_so_the_next_build_refetches(): void
+    {
+        $fetches = 0;
+        $counter = static function (string $url) use (&$fetches): array {
+            $fetches++;
+
+            return ['Response' => 'True', 'Title' => 'Inception'];
+        };
+        $noSleep = static function (float $seconds): void {
+        };
+
+        $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'first_key'));
+        $ensure = new \ReflectionMethod(OmdbPlugin::class, 'ensureApi');
+        $warm = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $warm);
+
+        (new \ReflectionProperty(OmdbApi::class, 'jsonFetcher'))->setValue($warm, $counter);
+        (new \ReflectionProperty(OmdbApi::class, 'timerSleep'))->setValue($warm, $noSleep);
+        $this->assertSame('Inception', $plugin->getDetails('tt1375666')['title'] ?? null);
+        $this->assertSame(1, $fetches);
+        $this->assertNotSame(
+            [],
+            (new \ReflectionProperty(OmdbApi::class, 'cache'))->getValue($warm),
+            'the warm read must leave a live cache entry for the carry to smuggle'
+        );
+
+        // Key change: the warm transport is discarded and its snapshot staged.
+        $plugin->configure(['enabled' => true, 'api_key' => 'second_key']);
+        $carry = new \ReflectionProperty(OmdbPlugin::class, 'pendingCarry');
+        $this->assertIsArray($carry->getValue($plugin), 'the discard must stage the carry snapshot');
+
+        // Disable inside the carry window must leave nothing resident.
+        $plugin->onDisable();
+        $this->assertNull($carry->getValue($plugin), 'onDisable must drop a staged carry');
+
+        // The next build starts empty and refetches instead of replaying.
+        $replacement = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $replacement);
+        $this->assertSame(
+            [],
+            (new \ReflectionProperty(OmdbApi::class, 'cache'))->getValue($replacement),
+            'the post-disable build must not inherit the discarded cache'
+        );
+        (new \ReflectionProperty(OmdbApi::class, 'jsonFetcher'))->setValue($replacement, $counter);
+        (new \ReflectionProperty(OmdbApi::class, 'timerSleep'))->setValue($replacement, $noSleep);
+
+        $this->assertSame('Inception', $plugin->getDetails('tt1375666')['title'] ?? null);
+        $this->assertSame(2, $fetches, 'the post-disable read must refetch upstream, never serve smuggled material');
+    }
+
     // -------------------------------------------------------------------------
     // onEnable logger resolution
     // -------------------------------------------------------------------------
@@ -1651,6 +1713,42 @@ final class OmdbPluginTest extends TestCase
         $this->assertCount(2, $logger->records);
         $this->assertSame(\Psr\Log\LogLevel::WARNING, $logger->records[1][0] ?? null);
         $this->assertSame(OmdbPlugin::TLS_VERIFICATION_DISABLED_WARNING, $logger->records[1][1] ?? null);
+    }
+
+    /**
+     * [S-omdb-11 r1 / OMB-4 law preserved] The reuse-path reminder describes
+     * the SETTINGS posture, which only self-built transports are guaranteed to
+     * carry: an injected client holds its own constructor posture and the
+     * opt-out setting can never reach it without a rebuild (rebuilds apply
+     * only when apiSelfBuilt). Reads through an injected client therefore stay
+     * silent no matter what the settings say — the OMB-4 warning was strictly
+     * a build-path event pre-change and must not become an injected-client
+     * one. The interval rewind proves the silence comes from the self-built
+     * guard, not from the reminder throttle.
+     */
+    public function test_tls_reminder_never_fires_for_an_injected_client(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $injected = new OmdbApi('key', true, 3600, $logger);
+        $plugin = new OmdbPlugin(
+            new OmdbSettings(enabled: true, apiKey: 'key', useSslVerification: false),
+            $logger,
+            $injected,
+        );
+        $ensure = new \ReflectionMethod(OmdbPlugin::class, 'ensureApi');
+
+        $ensure->invoke($plugin);
+        $ensure->invoke($plugin);
+        $rewind = new \ReflectionProperty(OmdbPlugin::class, 'tlsWarnedAt');
+        $rewind->setValue($plugin, (hrtime(true) / 1_000_000_000.0) - 7200.0);
+        $ensure->invoke($plugin);
+        $this->assertSame($injected, $ensure->invoke($plugin), 'the injected client must stay the active transport');
+
+        $this->assertSame(
+            [],
+            $logger->records,
+            'settings posture must never be attributed to an injected transport'
+        );
     }
 
     /**

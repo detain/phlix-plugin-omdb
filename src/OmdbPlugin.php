@@ -250,8 +250,18 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
     {
         if ($this->api !== null) {
             // [phlix-omdb-019] Reuse path: while the opt-out posture stays
-            // active, reads re-announce it on the reminder interval.
-            $this->maybeWarnTlsPosture();
+            // active, reads re-announce it on the reminder interval — but
+            // only for self-built transports. The settings fingerprint
+            // guarantees a self-built client carries the warned posture; an
+            // injected client carries its own constructor posture, which the
+            // opt-out setting can never reach without a rebuild (and
+            // rebuilds apply only when apiSelfBuilt). Warning for an injected
+            // client would attribute a posture the live transport does not
+            // have — the OMB-4 build-path law was never an injected-client
+            // event, and the reuse-path reminder must not become one.
+            if ($this->apiSelfBuilt === true) {
+                $this->maybeWarnTlsPosture();
+            }
 
             return $this->api;
         }
@@ -327,13 +337,22 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
     /**
      * Called by the loader once when the plugin is disabled.
      *
-     * Clears the response cache.
+     * Clears the response cache and drops any staged carry snapshot.
      *
      * @return void
      */
     public function onDisable(): void
     {
         $this->api?->clearCache();
+
+        // Zero-residency law (OmdbApi::clearCache): a disable must leave no
+        // response material resident, and the next read must be free to
+        // refetch. A carry staged by configure() is exactly such material —
+        // the whole validated cache of a discarded transport. Dropping it
+        // here closes the window where disable (or disable + re-enable)
+        // between the discard and the next build would prime the snapshot
+        // back in.
+        $this->pendingCarry = null;
     }
 
     /**
