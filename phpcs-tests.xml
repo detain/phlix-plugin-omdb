@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<ruleset name="phlix-plugin-omdb-tests">
+    <description>
+        PHPCS ruleset for tests/ [S-omdb-16]. Extends the full PSR12 standard
+        that src/ is held to, with ONE sniff excluded:
+        PSR1.Methods.CamelCapsMethodName. A strict `vendor/bin/phpcs tests
+        --standard=PSR12` run at 1bf8e77 measured 218 errors / 32 warnings;
+        216 of the errors (the entire PSR1.Methods.CamelCapsMethodName family:
+        every PHPUnit test_* method and every provide_* data provider across
+        the 9 test files) are the deliberate snake_case test-naming convention
+        used estate-wide for PHPUnit suites. The 2 remaining errors
+        (Squiz.Functions.MultiLineFunctionDeclaration,
+        Squiz.WhiteSpace.ScopeClosingBrace.ContentBefore) were CURED in source,
+        not excluded. Every other PSR12 sniff stays live.
+
+        Exit-code policy follows the phlix-shared precedent (1bcb844): the gate
+        is phpcs exiting nonzero. Warnings (31 Generic.Files.LineLength reflow
+        advisories + 1 PSR1.Files.SideEffects on the bootstrap) remain VISIBLE
+        in the report but do not fail the run, via
+        ignore_warnings_on_exit=1 - never via -n, which would hide the report
+        itself. Re-measure on a phpcs major bump.
+    </description>
+
+    <rule ref="PSR12">
+        <exclude name="PSR1.Methods.CamelCapsMethodName"/>
+    </rule>
+
+    <config name="ignore_warnings_on_exit" value="1"/>
+
+    <file>tests</file>
+</ruleset>

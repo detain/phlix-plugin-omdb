@@ -116,7 +116,12 @@ final class OmdbManifestParityTest extends TestCase
         foreach ($this->manifestSettings() as $key => $entry) {
             $propertyType = (string) (new ReflectionProperty(OmdbSettings::class, $this->camel($key)))->getType();
 
-            match ($entry['type']) {
+            $type = $entry['type'] ?? null;
+            if (!is_string($type)) {
+                $this->fail("manifest setting {$key} type must be a string.");
+            }
+
+            match ($type) {
                 'boolean' => $this->assertSame('bool', $propertyType, "manifest type boolean must bind a bool property ({$key})"),
                 'integer' => $this->assertSame('int', $propertyType, "manifest type integer must bind an int property ({$key})"),
                 'string' => $this->assertSame(
@@ -125,7 +130,7 @@ final class OmdbManifestParityTest extends TestCase
                     "manifest type string must bind a string property, nullable exactly when its default is null ({$key})"
                 ),
                 default => $this->fail(
-                    "manifest type '{$entry['type']}' for {$key} has no bind rule in this guard — "
+                    "manifest type '{$type}' for {$key} has no bind rule in this guard — "
                     . 'extend the guard deliberately when the vocabulary grows.'
                 ),
             };
@@ -160,6 +165,9 @@ final class OmdbManifestParityTest extends TestCase
         $readme = $this->readmeContents();
         $link = $this->manifestSettings()['api_key']['link'] ?? null;
         if ($link !== null) {
+            if (!is_string($link)) {
+                $this->fail('the api_key link declared in plugin.json must be a string.');
+            }
             $this->assertStringContainsString(
                 $link,
                 $readme,
@@ -171,7 +179,10 @@ final class OmdbManifestParityTest extends TestCase
     public function test_cache_ttl_documented_default_and_clamp_are_enforced_by_the_code(): void
     {
         $entry = $this->manifestSettings()['cache_ttl_seconds'];
-        $description = $entry['description'];
+        $description = $entry['description'] ?? null;
+        if (!is_string($description)) {
+            $this->fail('the cache_ttl_seconds description must be a string.');
+        }
 
         // The README mirrors the manifest description verbatim (previous test),
         // and the Features bullet re-uses the clamp days figure — bind both to
@@ -259,14 +270,18 @@ final class OmdbManifestParityTest extends TestCase
         return $manifest;
     }
 
-    /** @return array<string, array<string, mixed>> */
+    /** @return array<string, array<array-key, mixed>> */
     private function manifestSettings(): array
     {
         $manifest = $this->manifest();
         $this->assertArrayHasKey('settings', $manifest, 'plugin.json lost its settings table.');
         $this->assertIsArray($manifest['settings']);
 
+        $settings = [];
         foreach ($manifest['settings'] as $key => $entry) {
+            if (!is_string($key)) {
+                $this->fail('manifest settings keys must be strings.');
+            }
             $this->assertIsArray($entry, "Manifest setting {$key} must be an object.");
             foreach (self::REQUIRED_ENTRY_KEYS as $meta) {
                 $this->assertArrayHasKey($meta, $entry, "Manifest setting {$key} lost its {$meta} metadata.");
@@ -275,9 +290,10 @@ final class OmdbManifestParityTest extends TestCase
             if (array_key_exists('secret', $entry)) {
                 $this->assertIsBool($entry['secret'], "Manifest setting {$key} secret flag must be a real boolean.");
             }
+            $settings[$key] = $entry;
         }
 
-        return $manifest['settings'];
+        return $settings;
     }
 
     /**

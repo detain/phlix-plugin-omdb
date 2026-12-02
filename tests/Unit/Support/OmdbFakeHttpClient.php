@@ -106,6 +106,12 @@ final class OmdbFakeHttpClient extends Client
         return $fake;
     }
 
+    /**
+     * @param string               $url
+     * @param array<string, mixed> $options
+     *
+     * @return void
+     */
     public function request($url, $options = [])
     {
         $this->lastUrl = (string) $url;
@@ -113,18 +119,23 @@ final class OmdbFakeHttpClient extends Client
         $this->wireUrls[] = (string) $url;
 
         if ($this->redirectStatus !== null) {
-            $max = $options['allow_redirects']['max'] ?? 5;
+            $redirects = $options['allow_redirects'] ?? null;
+            $max = is_array($redirects) ? ($redirects['max'] ?? 5) : 5;
             if ($this->honorsRedirectCap === true && $max < 1) {
-                if (isset($options['error'])) {
-                    ($options['error'])(new \RuntimeException('Too many redirects. will not follow more than 0 redirects'));
+                $error = $options['error'] ?? null;
+                if (is_callable($error)) {
+                    $error(new \RuntimeException('Too many redirects. will not follow more than 0 redirects'));
                 }
 
                 return;
             }
 
-            if ($this->honorsRedirectCap === false && isset($options['success'])) {
-                // A generation ignoring the key would follow the Location.
-                ($options['success'])(new \Workerman\Http\Response($this->redirectStatus, ['Location' => (string) $this->redirectLocation], ''));
+            if ($this->honorsRedirectCap === false) {
+                $success = $options['success'] ?? null;
+                if (is_callable($success)) {
+                    // A generation ignoring the key would follow the Location.
+                    $success(new \Workerman\Http\Response($this->redirectStatus, ['Location' => (string) $this->redirectLocation], ''));
+                }
             }
 
             return;
@@ -135,8 +146,9 @@ final class OmdbFakeHttpClient extends Client
         }
 
         if ($this->successBody !== null) {
-            if (isset($options['success'])) {
-                ($options['success'])(new \Workerman\Http\Response(200, [], $this->successBody));
+            $success = $options['success'] ?? null;
+            if (is_callable($success)) {
+                $success(new \Workerman\Http\Response(200, [], $this->successBody));
             }
 
             return;
@@ -145,8 +157,9 @@ final class OmdbFakeHttpClient extends Client
         $template = $this->messageTemplate ?? 'Connection refused';
         $message = str_replace('{url}', (string) $url, $template);
 
-        if (isset($options['error'])) {
-            ($options['error'])(new \RuntimeException($message));
+        $error = $options['error'] ?? null;
+        if (is_callable($error)) {
+            $error(new \RuntimeException($message));
         }
     }
 }

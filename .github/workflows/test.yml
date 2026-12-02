@@ -47,6 +47,12 @@ jobs:
       - name: Run PHPCS
         run: vendor/bin/phpcs src --standard=PSR12
 
+      - name: Run PHPStan (tests)
+        run: vendor/bin/phpstan analyse -c phpstan-tests.neon
+
+      - name: Run PHPCS (tests)
+        run: vendor/bin/phpcs --standard=phpcs-tests.xml
+
   # S246 — this repository had NO security audit gate at all. On 2026-08-06 a
   # HIGH advisory (CVE-2026-67434, OS command injection, GHSA-hmqg-cxww-wqhq)
   # landed against squizlabs/php_codesniffer and nothing here would ever have

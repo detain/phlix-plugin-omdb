@@ -1,0 +1,11 @@
+parameters:
+    level: 9
+    paths:
+        - tests
+    treatPhpDocTypesAsCertain: false
+    # Zero ignoreErrors, mirroring phpstan.neon's rule [S-omdb-16]: the tests
+    # are held to the same level-9 bar as src. Every one of the 101 errors the
+    # first run reported was cured at the source (real type narrowings on
+    # mixed values from json/file/openssl seams, unused-nullable removals on
+    # fetcher closures, and one tautological assertion re-pointed to its
+    # un-narrowed value) - nothing was silenced. Do not add ignores; fix in code.

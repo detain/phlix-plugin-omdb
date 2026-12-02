@@ -240,7 +240,7 @@ final class OmdbApiTest extends TestCase
     public function test_json_fetcher_seam_bypasses_network(): void
     {
         $data = ['Response' => 'True', 'Title' => 'Inception', 'imdbRating' => '8.8'];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
 
         $result = $api->getByImdbId('tt1375666');
 
@@ -259,7 +259,7 @@ final class OmdbApiTest extends TestCase
 
     public function test_search_returns_empty_array_on_false_response(): void
     {
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => ['Response' => 'False']);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => ['Response' => 'False']);
 
         $result = $api->search('Inception');
 
@@ -268,7 +268,7 @@ final class OmdbApiTest extends TestCase
 
     public function test_search_returns_empty_array_when_search_key_missing(): void
     {
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => ['Response' => 'True']);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => ['Response' => 'True']);
 
         $result = $api->search('Inception');
 
@@ -277,7 +277,7 @@ final class OmdbApiTest extends TestCase
 
     public function test_search_returns_empty_array_when_results_not_array(): void
     {
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => ['Response' => 'True', 'Search' => 'not an array']);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => ['Response' => 'True', 'Search' => 'not an array']);
 
         $result = $api->search('Inception');
 
@@ -293,7 +293,7 @@ final class OmdbApiTest extends TestCase
                 ['imdbID' => 'tt0816692', 'Title' => 'Interstellar', 'Year' => '2014', 'Type' => 'movie'],
             ],
         ];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
 
         $result = $api->search('Inception');
 
@@ -313,7 +313,7 @@ final class OmdbApiTest extends TestCase
                 ['imdbID' => 'tt0816692', 'Title' => 'Interstellar', 'Year' => '2014', 'Type' => 'movie'],
             ],
         ];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
 
         $result = $api->search('Inception');
 
@@ -339,7 +339,7 @@ final class OmdbApiTest extends TestCase
                 ['imdbID' => 'tt0957970', 'Title' => 'Inception: IMAX', 'Year' => '2010', 'Type' => 'N/A'],
             ],
         ];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
 
         $result = $api->search('Inception');
 
@@ -359,7 +359,7 @@ final class OmdbApiTest extends TestCase
             ],
         ];
         $capturedUrl = null;
-        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl, $data): ?array {
+        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl, $data): array {
             $capturedUrl = $url;
             return $data;
         });
@@ -379,7 +379,7 @@ final class OmdbApiTest extends TestCase
                 ['imdbID' => 'tt1375666', 'Title' => 'Inception', 'Year' => '2010', 'Type' => 'movie'],
             ],
         ];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
 
         $result = $api->search('Inception');
 
@@ -398,7 +398,7 @@ final class OmdbApiTest extends TestCase
 
     public function test_get_by_imdb_id_returns_null_on_false_response(): void
     {
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => ['Response' => 'False']);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => ['Response' => 'False']);
 
         $result = $api->getByImdbId('tt1375666');
 
@@ -414,7 +414,7 @@ final class OmdbApiTest extends TestCase
     public function test_get_by_imdb_id_returns_null_when_response_member_missing(): void
     {
         $body = ['Title' => 'Inception', 'Year' => '2010'];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $body);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $body);
 
         $this->assertNull($api->getByImdbId('tt1375666'));
     }
@@ -422,7 +422,7 @@ final class OmdbApiTest extends TestCase
     public function test_get_by_imdb_id_returns_null_when_response_member_is_junk(): void
     {
         $body = ['Response' => 'OK', 'Title' => 'Inception'];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $body);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $body);
 
         $this->assertNull($api->getByImdbId('tt1375666'));
     }
@@ -430,7 +430,7 @@ final class OmdbApiTest extends TestCase
     public function test_get_by_imdb_id_returns_null_when_title_missing(): void
     {
         $body = ['Response' => 'True', 'Year' => '2010'];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $body);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $body);
 
         $this->assertNull($api->getByImdbId('tt1375666'));
     }
@@ -438,7 +438,7 @@ final class OmdbApiTest extends TestCase
     public function test_get_by_imdb_id_returns_null_when_title_is_empty(): void
     {
         $body = ['Response' => 'True', 'Title' => ''];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $body);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $body);
 
         $this->assertNull($api->getByImdbId('tt1375666'));
     }
@@ -446,7 +446,7 @@ final class OmdbApiTest extends TestCase
     public function test_get_by_imdb_id_returns_null_when_title_is_not_a_string(): void
     {
         $body = ['Response' => 'True', 'Title' => ['Inception']];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $body);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $body);
 
         $this->assertNull($api->getByImdbId('tt1375666'));
     }
@@ -472,7 +472,7 @@ final class OmdbApiTest extends TestCase
             'Type' => 'movie',
             'imdbRating' => '8.8',
         ];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
 
         $result = $api->getByImdbId('tt1375666');
 
@@ -487,7 +487,7 @@ final class OmdbApiTest extends TestCase
     public function test_clear_cache_clears_internal_cache(): void
     {
         $data = ['Response' => 'True', 'Title' => 'Inception', 'imdbRating' => '8.8'];
-        $api = new OmdbApi('key', true, 3600, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 3600, null, static fn(string $url): array => $data);
 
         // First call populates cache
         $api->getByImdbId('tt1375666');
@@ -624,6 +624,9 @@ final class OmdbApiTest extends TestCase
         $method = new \ReflectionMethod(OmdbApi::class, 'httpClientOptions');
         $method->setAccessible(true);
         $options = $method->invoke($api);
+        if (!is_array($options)) {
+            $this->fail('httpClientOptions() seam must return an array');
+        }
 
         $this->assertSame(
             ['timeout', 'context'],
@@ -654,6 +657,9 @@ final class OmdbApiTest extends TestCase
         $method = new \ReflectionMethod(OmdbApi::class, 'httpClientOptions');
         $method->setAccessible(true);
         $options = $method->invoke($api);
+        if (!is_array($options)) {
+            $this->fail('httpClientOptions() seam must return an array');
+        }
 
         $this->assertArrayNotHasKey('verify_ssl', $options);
         $this->assertSame(
@@ -834,7 +840,7 @@ final class OmdbApiTest extends TestCase
         // Create API with empty string apiKey - but wait, the constructor doesn't validate
         // The empty string check is in ensureApi which is private on OmdbPlugin
         // So we test this via the plugin instead
-        $api = new OmdbApi('', true, 0, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('', true, 0, null, static fn(string $url): array => $data);
 
         // Even with empty key, the API will try to use it - OmdbPlugin handles the validation
         $result = $api->search('Inception');
@@ -899,7 +905,7 @@ final class OmdbApiTest extends TestCase
     public function test_http_get_json_caches_responses(): void
     {
         $data = ['Response' => 'True', 'Title' => 'Inception', 'imdbRating' => '8.8'];
-        $api = new OmdbApi('key', true, 3600, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 3600, null, static fn(string $url): array => $data);
 
         // Make two calls to the same URL
         $api->getByImdbId('tt1375666');
@@ -921,7 +927,7 @@ final class OmdbApiTest extends TestCase
     public function test_http_get_json_does_not_cache_when_ttl_zero(): void
     {
         $data = ['Response' => 'True', 'Title' => 'Inception', 'imdbRating' => '8.8'];
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
 
         $api->getByImdbId('tt1375666');
 
@@ -940,7 +946,7 @@ final class OmdbApiTest extends TestCase
     public function test_get_by_imdb_id_requests_full_plot(): void
     {
         $capturedUrl = null;
-        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl): ?array {
+        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl): array {
             $capturedUrl = $url;
             return ['Response' => 'True', 'Title' => 'Inception'];
         });
@@ -957,7 +963,7 @@ final class OmdbApiTest extends TestCase
     public function test_search_includes_api_key_in_url(): void
     {
         $capturedUrl = null;
-        $api = new OmdbApi('my_test_key', true, 0, null, static function (string $url) use (&$capturedUrl): ?array {
+        $api = new OmdbApi('my_test_key', true, 0, null, static function (string $url) use (&$capturedUrl): array {
             $capturedUrl = $url;
             return ['Response' => 'True', 'Search' => []];
         });
@@ -974,7 +980,7 @@ final class OmdbApiTest extends TestCase
     public function test_search_uses_correct_endpoint(): void
     {
         $capturedUrl = null;
-        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl): ?array {
+        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl): array {
             $capturedUrl = $url;
             return ['Response' => 'True', 'Search' => []];
         });
@@ -991,7 +997,7 @@ final class OmdbApiTest extends TestCase
     public function test_get_by_imdb_id_uses_correct_endpoint(): void
     {
         $capturedUrl = null;
-        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl): ?array {
+        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl): array {
             $capturedUrl = $url;
             return ['Response' => 'True', 'Title' => 'Inception'];
         });
@@ -1107,7 +1113,7 @@ final class OmdbApiTest extends TestCase
         $callCount = 0;
         $data = ['Response' => 'True', 'Title' => 'Inception', 'imdbRating' => '8.8'];
 
-        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$callCount, $data): ?array {
+        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$callCount, $data): array {
             $callCount++;
             return $data;
         });
@@ -1137,7 +1143,7 @@ final class OmdbApiTest extends TestCase
         $data = ['Response' => 'True', 'Title' => 'Inception', 'imdbRating' => '8.8'];
 
         // Production-shaped TTL; staleness is injected, not waited out.
-        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$callCount, $data): ?array {
+        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$callCount, $data): array {
             $callCount++;
             return $data;
         });
@@ -1157,9 +1163,21 @@ final class OmdbApiTest extends TestCase
         $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
         $cache->setAccessible(true);
         $entries = $cache->getValue($api);
+        if (!is_array($entries)) {
+            $this->fail('the cache seam must hold an array of entries');
+        }
         $key = array_key_first($entries);
         $this->assertIsString($key, 'the first call must have populated the cache');
-        $entries[$key]['_cached_at'] = $clock->invoke($api) - 3610.0;
+        $entry = $entries[$key];
+        if (!is_array($entry)) {
+            $this->fail('each cached entry must be an array');
+        }
+        $now = $clock->invoke($api);
+        if (!is_float($now)) {
+            $this->fail('clock() seam must return a float');
+        }
+        $entry['_cached_at'] = $now - 3610.0;
+        $entries[$key] = $entry;
         $cache->setValue($api, $entries);
 
         // Second call - cache should be expired, jsonFetcher called again
@@ -1363,6 +1381,37 @@ final class OmdbApiTest extends TestCase
     /**
      * Drive the real-HTTP transport with a preconfigured fake client.
      */
+    /**
+     * Parse a log-context value destined for a string assertion: a shape
+     * change must fail the test loudly, not ride a silent (string) cast.
+     *
+     * @param array<array-key, mixed> $context
+     */
+    private static function contextString(array $context, string $key): string
+    {
+        $value = $context[$key] ?? null;
+        if (!is_string($value)) {
+            self::fail(sprintf('log context key "%s" must be a string, got %s', $key, get_debug_type($value)));
+        }
+
+        return $value;
+    }
+
+    /**
+     * Read a source file for the tripwire tests: an unreadable file must
+     * fail loudly here, not degrade into an empty string that later
+     * substr_count assertions would misattribute to the tripwire itself.
+     */
+    private static function readSource(string $path): string
+    {
+        $src = file_get_contents($path);
+        if (!is_string($src)) {
+            self::fail('tripwire source file must be readable: ' . $path);
+        }
+
+        return $src;
+    }
+
     private function injectClient(OmdbApi $api, OmdbFakeHttpClient $client): void
     {
         $property = new \ReflectionProperty(OmdbApi::class, 'httpClient');
@@ -1422,8 +1471,7 @@ final class OmdbApiTest extends TestCase
      */
     public function test_sleep_vectors_stay_behind_the_generation_guards(): void
     {
-        $src = (string) file_get_contents(__DIR__ . '/../../src/OmdbApi.php');
-        $this->assertIsString($src);
+        $src = self::readSource(__DIR__ . '/../../src/OmdbApi.php');
 
         $this->assertSame(
             1,
@@ -1482,10 +1530,10 @@ final class OmdbApiTest extends TestCase
         $this->assertCount(1, $logger->records);
         [, $message, $context] = $logger->records[0];
         $this->assertSame('OMDb HTTP error', $message);
-        $this->assertStringNotContainsString(self::CANARY_KEY, (string) $context['url']);
-        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
+        $this->assertStringNotContainsString(self::CANARY_KEY, self::contextString($context, 'url'));
+        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, self::contextString($context, 'url'));
         // Diagnostics must survive redaction: host + path + other params stay.
-        $this->assertStringContainsString('https://www.omdbapi.com/?s=Inception', (string) $context['url']);
+        $this->assertStringContainsString('https://www.omdbapi.com/?s=Inception', self::contextString($context, 'url'));
     }
 
     /**
@@ -1503,10 +1551,10 @@ final class OmdbApiTest extends TestCase
         $this->assertNull($details);
         $this->assertCount(1, $logger->records);
         [, , $context] = $logger->records[0];
-        $this->assertStringNotContainsString(self::CANARY_KEY, (string) $context['url']);
-        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
-        $this->assertStringContainsString('i=tt0120737', (string) $context['url']);
-        $this->assertStringContainsString('plot=full', (string) $context['url']);
+        $this->assertStringNotContainsString(self::CANARY_KEY, self::contextString($context, 'url'));
+        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, self::contextString($context, 'url'));
+        $this->assertStringContainsString('i=tt0120737', self::contextString($context, 'url'));
+        $this->assertStringContainsString('plot=full', self::contextString($context, 'url'));
     }
 
     /**
@@ -1523,7 +1571,7 @@ final class OmdbApiTest extends TestCase
 
         $this->assertCount(1, $logger->records);
         [, , $context] = $logger->records[0];
-        $error = (string) $context['error'];
+        $error = self::contextString($context, 'error');
         $this->assertStringNotContainsString(self::CANARY_KEY, $error);
         $this->assertStringContainsString('timed out after 10 seconds', $error);
     }
@@ -1643,7 +1691,7 @@ final class OmdbApiTest extends TestCase
     public function test_over_limit_envelope_logs_distinguishable_warning_and_returns_null(): void
     {
         $logger = new OmdbCapturingLogger();
-        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger, static fn (string $url): ?array => [
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger, static fn (string $url): array => [
             'Response' => 'False',
             'Error' => 'API key is over its daily limit.',
         ]);
@@ -1665,7 +1713,7 @@ final class OmdbApiTest extends TestCase
      */
     public function test_over_limit_search_path_returns_empty_and_arms_cooldown(): void
     {
-        $api = new OmdbApi('key', true, 0, null, static fn (string $url): ?array => [
+        $api = new OmdbApi('key', true, 0, null, static fn (string $url): array => [
             'Response' => 'False',
             'Error' => 'API rate limit exceeded.',
         ]);
@@ -1681,7 +1729,7 @@ final class OmdbApiTest extends TestCase
     public function test_over_limit_cooldown_suppresses_further_requests(): void
     {
         $calls = 0;
-        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$calls): ?array {
+        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$calls): array {
             $calls++;
             if ($calls === 1) {
                 return ['Response' => 'False', 'Error' => 'API key is over its daily limit.'];
@@ -1705,7 +1753,7 @@ final class OmdbApiTest extends TestCase
     {
         $inception = ['Response' => 'True', 'Title' => 'Inception'];
         $calls = 0;
-        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$calls, $inception): ?array {
+        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$calls, $inception): array {
             $calls++;
             if (str_contains($url, 'i=tt1375666') === true) {
                 return $inception;
@@ -1715,7 +1763,8 @@ final class OmdbApiTest extends TestCase
         });
         $this->neutralizeRateLimitSleep($api);
 
-        $this->assertNotNull($api->getByImdbId('tt1375666'));
+        $first = $api->getByImdbId('tt1375666');
+        $this->assertNotNull($first);
         $this->assertNull($api->getByImdbId('tt0816692'));
         $this->assertTrue($api->isOverLimitCoolingDown());
 
@@ -1732,7 +1781,7 @@ final class OmdbApiTest extends TestCase
      */
     public function test_over_limit_envelope_is_never_cached(): void
     {
-        $api = new OmdbApi('key', true, 3600, null, static fn (string $url): ?array => [
+        $api = new OmdbApi('key', true, 3600, null, static fn (string $url): array => [
             'Response' => 'False',
             'Error' => 'API key is over its daily limit.',
         ]);
@@ -1756,7 +1805,7 @@ final class OmdbApiTest extends TestCase
      */
     public function test_bad_key_envelope_is_never_cached(): void
     {
-        $api = new OmdbApi('key', true, 3600, null, static fn (string $url): ?array => [
+        $api = new OmdbApi('key', true, 3600, null, static fn (string $url): array => [
             'Response' => 'False',
             'Error' => 'Invalid API key.',
         ]);
@@ -1778,7 +1827,7 @@ final class OmdbApiTest extends TestCase
     public function test_repaired_key_is_not_shadowed_by_a_cached_error_envelope(): void
     {
         $calls = 0;
-        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$calls): ?array {
+        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$calls): array {
             $calls++;
             if ($calls === 1) {
                 return ['Response' => 'False', 'Error' => 'Invalid API key.'];
@@ -1788,7 +1837,8 @@ final class OmdbApiTest extends TestCase
         });
         $this->neutralizeRateLimitSleep($api);
 
-        $this->assertNull($api->getByImdbId('tt1375666'));
+        $rejected = $api->getByImdbId('tt1375666');
+        $this->assertNull($rejected);
 
         $recovered = $api->getByImdbId('tt1375666');
 
@@ -1812,7 +1862,7 @@ final class OmdbApiTest extends TestCase
         ];
 
         foreach ($envelopes as $envelope) {
-            $api = new OmdbApi('key', true, 3600, null, static fn (string $url): ?array => $envelope);
+            $api = new OmdbApi('key', true, 3600, null, static fn (string $url): array => $envelope);
 
             $this->assertNull($api->getByImdbId('tt1375666'));
 
@@ -1834,7 +1884,7 @@ final class OmdbApiTest extends TestCase
     {
         $logger = new OmdbCapturingLogger();
         $calls = 0;
-        $api = new OmdbApi('key', true, 3600, $logger, static function (string $url) use (&$calls): ?array {
+        $api = new OmdbApi('key', true, 3600, $logger, static function (string $url) use (&$calls): array {
             $calls++;
 
             return ['Response' => 'False', 'Error' => 'Title not found.'];
@@ -1859,7 +1909,7 @@ final class OmdbApiTest extends TestCase
     public function test_suppressed_request_is_logged_not_silent(): void
     {
         $logger = new OmdbCapturingLogger();
-        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger, static fn (string $url): ?array => [
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger, static fn (string $url): array => [
             'Response' => 'False',
             'Error' => 'API key is over its daily limit.',
         ]);
@@ -1878,7 +1928,7 @@ final class OmdbApiTest extends TestCase
      */
     public function test_cooldown_expires_at_next_utc_midnight(): void
     {
-        $api = new OmdbApi('key', true, 0, null, static fn (string $url): ?array => [
+        $api = new OmdbApi('key', true, 0, null, static fn (string $url): array => [
             'Response' => 'False',
             'Error' => 'API key is over its daily limit.',
         ]);
@@ -1902,7 +1952,7 @@ final class OmdbApiTest extends TestCase
     public function test_cooldown_expiry_resumes_requests(): void
     {
         $calls = 0;
-        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$calls): ?array {
+        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$calls): array {
             $calls++;
             if ($calls === 1) {
                 return ['Response' => 'False', 'Error' => 'API key is over its daily limit.'];
@@ -1977,7 +2027,7 @@ final class OmdbApiTest extends TestCase
     {
         $calls = 0;
         $data = ['Response' => 'True', 'Title' => 'Inception'];
-        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$calls, $data): ?array {
+        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$calls, $data): array {
             $calls++;
 
             return $data;
@@ -2003,20 +2053,27 @@ final class OmdbApiTest extends TestCase
     public function test_fresh_return_matches_its_cache_replay_and_hides_the_stamp(): void
     {
         $data = ['Response' => 'True', 'Title' => 'Inception', 'imdbRating' => '8.8'];
-        $api = new OmdbApi('key', true, 3600, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 3600, null, static fn(string $url): array => $data);
 
         $fresh = $api->getByImdbId('tt1375666');
         $replay = $api->getByImdbId('tt1375666');
 
         $this->assertIsArray($fresh);
-        $this->assertSame($data, $fresh, 'a cacheable response must reach the caller exactly as decoded');
         $this->assertFalse(array_key_exists('_cached_at', $fresh), 'miss-path returns must not leak the cache stamp');
+        $this->assertSame($data, $fresh, 'a cacheable response must reach the caller exactly as decoded');
         $this->assertSame($fresh, $replay, 'miss path and hit path must return the same shape');
 
         $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
         $cache->setAccessible(true);
         $entries = $cache->getValue($api);
-        $entry = $entries[array_key_first($entries)] ?? null;
+        if (!is_array($entries)) {
+            $this->fail('the cache seam must hold an array of entries');
+        }
+        $entryKey = array_key_first($entries);
+        if ($entryKey === null) {
+            $this->fail('the cache seam must hold at least one entry');
+        }
+        $entry = $entries[$entryKey] ?? null;
         $this->assertIsArray($entry);
         $this->assertArrayHasKey('_cached_at', $entry, 'the stored copy must carry the stamp');
     }
@@ -2029,7 +2086,7 @@ final class OmdbApiTest extends TestCase
     public function test_expired_entries_are_pruned_when_a_new_response_is_cached(): void
     {
         $data = ['Response' => 'True', 'Title' => 'Inception'];
-        $api = new OmdbApi('key', true, 3600, null, static fn(string $url): ?array => $data);
+        $api = new OmdbApi('key', true, 3600, null, static fn(string $url): array => $data);
 
         $clock = new \ReflectionMethod(OmdbApi::class, 'clock');
         $clock->setAccessible(true);
@@ -2039,11 +2096,18 @@ final class OmdbApiTest extends TestCase
         // Plant an entry whose stamp is older than the TTL window — on the
         // same monotonic clock the class itself reads, so the expiry is
         // deterministic regardless of machine uptime.
-        $cache->setValue($api, ['stale-key' => ['Response' => 'True', '_cached_at' => $clock->invoke($api) - 3610.0]]);
+        $now = $clock->invoke($api);
+        if (!is_float($now)) {
+            $this->fail('clock() seam must return a float');
+        }
+        $cache->setValue($api, ['stale-key' => ['Response' => 'True', '_cached_at' => $now - 3610.0]]);
 
         $this->assertNotNull($api->getByImdbId('tt1375666'));
 
         $entries = $cache->getValue($api);
+        if (!is_array($entries)) {
+            $this->fail('the cache seam must hold an array of entries');
+        }
         $this->assertArrayNotHasKey('stale-key', $entries, 'expired entries must be evicted on cache write');
         $this->assertNotEmpty($entries, 'the fresh response must still be cached');
     }
@@ -2055,8 +2119,7 @@ final class OmdbApiTest extends TestCase
      */
     public function test_omdb_api_stays_free_of_the_unused_null_logger_import(): void
     {
-        $src = (string) file_get_contents(__DIR__ . '/../../src/OmdbApi.php');
-        $this->assertIsString($src);
+        $src = self::readSource(__DIR__ . '/../../src/OmdbApi.php');
         $this->assertStringNotContainsString('use Psr\Log\NullLogger;', $src);
     }
 
@@ -2169,8 +2232,7 @@ final class OmdbApiTest extends TestCase
      */
     public function test_curl_fallback_pins_https_only_bounded_verification_honoring_options(): void
     {
-        $src = (string) file_get_contents(__DIR__ . '/../../src/OmdbApi.php');
-        $this->assertIsString($src);
+        $src = self::readSource(__DIR__ . '/../../src/OmdbApi.php');
 
         $this->assertSame(1, substr_count($src, 'CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC'));
         $this->assertSame(1, substr_count($src, 'CURLOPT_CONNECTTIMEOUT => self::HTTP_TIMEOUT_SEC'));
@@ -2203,7 +2265,7 @@ final class OmdbApiTest extends TestCase
         [, $message, $context] = $logger->records[0];
         $this->assertSame('OMDb request timed out: the HTTP transport never responded, so the lookup returned no result; check outbound network access to omdbapi.com', $message);
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
-        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
+        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, self::contextString($context, 'url'));
     }
 
     /**
@@ -2222,8 +2284,8 @@ final class OmdbApiTest extends TestCase
         $this->assertCount(1, $logger->records);
         [, , $context] = $logger->records[0];
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
-        $this->assertStringContainsString(OmdbApi::MASKED_APIKEY, (string) $context['error']);
-        $this->assertStringContainsString('without a parameter name', (string) $context['error']);
+        $this->assertStringContainsString(OmdbApi::MASKED_APIKEY, self::contextString($context, 'error'));
+        $this->assertStringContainsString('without a parameter name', self::contextString($context, 'error'));
     }
 
     /**
@@ -2273,7 +2335,9 @@ final class OmdbApiTest extends TestCase
         $key = openssl_pkey_new(['private_key_bits' => 2048]);
         $this->assertNotFalse($key);
         $csr = openssl_csr_new(['commonName' => '127.0.0.1'], $key);
-        $this->assertNotFalse($csr);
+        if (!$csr instanceof \OpenSSLCertificateSigningRequest) {
+            $this->fail('csr generation must succeed for the TLS fixture');
+        }
         $crt = openssl_csr_sign($csr, null, $key, 1);
         $this->assertNotFalse($crt);
         openssl_x509_export($crt, $certPem);
@@ -2349,7 +2413,7 @@ final class OmdbApiTest extends TestCase
         $this->assertSame('warning', $level);
         $this->assertSame('OMDb returned an empty response body', $message);
         $this->assertSame(200, $context['status']);
-        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
+        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, self::contextString($context, 'url'));
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
     }
 
@@ -2383,7 +2447,7 @@ final class OmdbApiTest extends TestCase
         [$level, $message, $context] = $logger->records[0];
         $this->assertSame('warning', $level);
         $this->assertSame('OMDb returned an empty response body', $message);
-        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
+        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, self::contextString($context, 'url'));
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
         $this->assertArrayNotHasKey('status', $context);
     }

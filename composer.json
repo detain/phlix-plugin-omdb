@@ -38,6 +38,9 @@
     },
     "scripts": {
         "phpstan": "vendor/bin/phpstan analyse src --level=9",
-        "phpcs": "vendor/bin/phpcs src --standard=PSR12"
+        "phpcs": "vendor/bin/phpcs src --standard=PSR12",
+        "phpstan-tests": "vendor/bin/phpstan analyse -c phpstan-tests.neon",
+        "phpcs-tests": "vendor/bin/phpcs --standard=phpcs-tests.xml",
+        "test": "vendor/bin/phpunit"
     }
 }

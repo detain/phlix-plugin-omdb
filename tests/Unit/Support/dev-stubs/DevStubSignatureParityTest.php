@@ -96,12 +96,13 @@ final class DevStubSignatureParityTest extends TestCase
      */
     public function testBootstrapRecordsStubVersusRealResolution(): void
     {
-        self::assertTrue(
-            defined('PHLIX_OMDB_TESTS_DEV_STUB_CONTRACTS'),
-            'tests/bootstrap.php did not define PHLIX_OMDB_TESTS_DEV_STUB_CONTRACTS — the '
-            . 'dev-stub belt ran without recording which contracts it served, so this guard '
-            . 'cannot prove it is diffing real interfaces. Restore the record in tests/bootstrap.php.'
-        );
+        if (!defined('PHLIX_OMDB_TESTS_DEV_STUB_CONTRACTS')) {
+            self::fail(
+                'tests/bootstrap.php did not define PHLIX_OMDB_TESTS_DEV_STUB_CONTRACTS — the '
+                . 'dev-stub belt ran without recording which contracts it served, so this guard '
+                . 'cannot prove it is diffing real interfaces. Restore the record in tests/bootstrap.php.'
+            );
+        }
 
         /** @var mixed $belt */
         $belt = constant('PHLIX_OMDB_TESTS_DEV_STUB_CONTRACTS');

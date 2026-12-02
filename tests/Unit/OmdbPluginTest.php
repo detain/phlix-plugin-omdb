@@ -173,7 +173,7 @@ final class OmdbPluginTest extends TestCase
     public function test_onEnable_performs_zero_http(): void
     {
         $calls = 0;
-        $fetcher = static function (string $url) use (&$calls): ?array {
+        $fetcher = static function (string $url) use (&$calls): array {
             $calls++;
             return ['Response' => 'True', 'Search' => []];
         };
@@ -219,7 +219,11 @@ final class OmdbPluginTest extends TestCase
         $this->assertNotContains('metascore', $sources);
         $this->assertNotContains('omdb', $sources);
         $this->assertNotContains('aggregate', $sources);
-        $this->assertCount(2, $result['ratings']);
+        $ratings = $result['ratings'] ?? null;
+        if (!is_array($ratings)) {
+            $this->fail('getDetails must expose a ratings list');
+        }
+        $this->assertCount(2, $ratings);
     }
 
     /**
@@ -239,7 +243,11 @@ final class OmdbPluginTest extends TestCase
         $result = $plugin->getDetails('tt1375666');
 
         $this->assertArrayNotHasKey('metascore', $result);
-        $this->assertSame([], array_column($result['ratings'], 'source'));
+        $ratings = $result['ratings'] ?? null;
+        if (!is_array($ratings)) {
+            $this->fail('getDetails must expose a ratings list');
+        }
+        $this->assertSame([], array_column($ratings, 'source'));
     }
 
     /**
@@ -336,7 +344,7 @@ final class OmdbPluginTest extends TestCase
     public function test_search_passes_year_hint_to_api(): void
     {
         $capturedUrl = null;
-        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl): ?array {
+        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$capturedUrl): array {
             $capturedUrl = $url;
             return ['Response' => 'True', 'Search' => []];
         });
@@ -403,7 +411,11 @@ final class OmdbPluginTest extends TestCase
         $this->assertSame('PG-13', $result['rated']);
         $this->assertSame('148 min', $result['runtime']);
         $this->assertSame('movie', $result['type']);
-        $this->assertCount(2, $result['ratings']);
+        $ratings = $result['ratings'] ?? null;
+        if (!is_array($ratings)) {
+            $this->fail('getDetails must expose a ratings list');
+        }
+        $this->assertCount(2, $ratings);
     }
 
     // -------------------------------------------------------------------------
@@ -493,7 +505,7 @@ final class OmdbPluginTest extends TestCase
     public function test_onDisable_clears_api_cache(): void
     {
         $fetches = 0;
-        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$fetches): ?array {
+        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$fetches): array {
             $fetches++;
 
             return ['Response' => 'True', 'Title' => 'Inception', 'imdbRating' => '8.8'];
@@ -504,10 +516,16 @@ final class OmdbPluginTest extends TestCase
         $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
         $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'key'), null, $api);
 
-        $this->assertSame('Inception', $plugin->getDetails('tt1375666')['title']);
-        $this->assertSame('Inception', $plugin->getDetails('tt1375666')['title']);
+        $firstRead = $plugin->getDetails('tt1375666');
+        $this->assertSame('Inception', $firstRead['title']);
+        $secondRead = $plugin->getDetails('tt1375666');
+        $this->assertSame('Inception', $secondRead['title']);
         $this->assertSame(1, $fetches, 'second read must be a cache hit');
-        $this->assertCount(1, $cache->getValue($api), 'cache must be populated before onDisable');
+        $cachedEntries = $cache->getValue($api);
+        if (!is_array($cachedEntries)) {
+            $this->fail('the cache seam must hold an array of entries');
+        }
+        $this->assertCount(1, $cachedEntries, 'cache must be populated before onDisable');
 
         $plugin->onDisable();
 
@@ -613,7 +631,7 @@ final class OmdbPluginTest extends TestCase
      */
     private function makeConfiguredPluginWithDetails(array $details): OmdbPlugin
     {
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $details);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $details);
 
         return new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'key'), null, $api);
     }
@@ -626,7 +644,7 @@ final class OmdbPluginTest extends TestCase
      */
     private function makeConfiguredPluginWithSearch(array $searchResults): OmdbPlugin
     {
-        $api = new OmdbApi('key', true, 0, null, fn(string $url): ?array => [
+        $api = new OmdbApi('key', true, 0, null, fn(string $url): array => [
             'Response' => 'True',
             'Search' => array_map(
                 static fn(array $r) => [
@@ -650,7 +668,7 @@ final class OmdbPluginTest extends TestCase
      */
     private function makeConfiguredPluginWithPoster(array $details): OmdbPlugin
     {
-        $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => $details);
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $details);
 
         return new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'key'), null, $api);
     }
@@ -865,7 +883,10 @@ final class OmdbPluginTest extends TestCase
     public function test_onEnable_does_not_overwrite_existing_logger(): void
     {
         $customLogger = new class extends \Psr\Log\AbstractLogger {
-            public function log($level, $message, array $context = []): void {}
+            /** @param string|\Stringable $message */
+            public function log($level, $message, array $context = []): void
+            {
+            }
         };
 
         $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'key'), $customLogger);
@@ -1135,7 +1156,11 @@ final class OmdbPluginTest extends TestCase
 
         $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
 
-        $this->assertSame(16384, strlen($result['plot']));
+        $plot = $result['plot'] ?? null;
+        if (!is_string($plot)) {
+            $this->fail('getDetails must expose a plot string');
+        }
+        $this->assertSame(16384, strlen($plot));
         $this->assertSame('Inception', $result['title']);
     }
 
@@ -1352,10 +1377,24 @@ final class OmdbPluginTest extends TestCase
      * namespace's classes (OmdbApi, OmdbSettings) are redundant noise and
      * must not return.
      */
+    /**
+     * Read a source file for the tripwire tests: an unreadable file must
+     * fail loudly here, not degrade into an empty string that later
+     * string assertions would misattribute to the tripwire itself.
+     */
+    private static function readSource(string $path): string
+    {
+        $src = file_get_contents($path);
+        if (!is_string($src)) {
+            self::fail('tripwire source file must be readable: ' . $path);
+        }
+
+        return $src;
+    }
+
     public function test_omdb_plugin_carries_no_same_namespace_imports(): void
     {
-        $src = (string) file_get_contents(__DIR__ . '/../../src/OmdbPlugin.php');
-        $this->assertIsString($src);
+        $src = self::readSource(__DIR__ . '/../../src/OmdbPlugin.php');
         $this->assertStringNotContainsString('use Phlix\\Plugins\\Metadata\\Omdb\\', $src);
     }
 
@@ -1378,7 +1417,11 @@ final class OmdbPluginTest extends TestCase
 
         $checked = 0;
         foreach ($files as $file) {
-            foreach (file($file) as $lineNo => $line) {
+            $lines = file($file);
+            if ($lines === false) {
+                $this->fail('workflow file must be readable: ' . $file);
+            }
+            foreach ($lines as $lineNo => $line) {
                 if (preg_match('/^\s*-?\s*uses:\s*(\S+)/', $line, $m) !== 1) {
                     continue;
                 }
@@ -1402,8 +1445,7 @@ final class OmdbPluginTest extends TestCase
      */
     public function test_plugin_does_not_revalidate_rows_the_api_layer_already_parsed(): void
     {
-        $src = (string) file_get_contents(__DIR__ . '/../../src/OmdbPlugin.php');
-        $this->assertIsString($src);
+        $src = self::readSource(__DIR__ . '/../../src/OmdbPlugin.php');
         $this->assertStringNotContainsString('is_array(', $src);
     }
 
@@ -1452,6 +1494,7 @@ final class OmdbPluginTest extends TestCase
             /** @var list<array{mixed, string, array<array-key, mixed>}> */
             public array $records = [];
 
+            /** @param string|\Stringable $message */
             public function log($level, $message, array $context = []): void
             {
                 $this->records[] = [$level, (string) $message, $context];

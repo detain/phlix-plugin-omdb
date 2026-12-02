@@ -23,8 +23,15 @@ final class OmdbCapturingLogger extends AbstractLogger
     /** @var list<array{string, string, array<string, mixed>}> */
     public array $records = [];
 
+    /**
+     * @param mixed                $level   PSR-3 loose level; src call sites pass
+     *                                        string LogLevel constants.
+     * @param string|\Stringable   $message Matches the psr/log 3 parent native type;
+     *                                        kept in a docblock so the same class
+     *                                        stays loadable under psr/log ^1|^2.
+     */
     public function log($level, $message, array $context = []): void
     {
-        $this->records[] = [(string) $level, (string) $message, $context];
+        $this->records[] = [is_scalar($level) ? (string) $level : '', (string) $message, $context];
     }
 }
