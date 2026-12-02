@@ -2986,4 +2986,110 @@ final class OmdbApiTest extends TestCase
         $this->assertIsFloat($second);
         $this->assertGreaterThanOrEqual($first, $second);
     }
+
+    /**
+     * [phlix-omdb-028] The dedup memo makes one id cost one upstream dispatch
+     * inside its window — the stand-in for a disabled replay cache, so a
+     * ttl=0 client cannot double-burn quota on back-to-back reads.
+     */
+    public function test_dedup_makes_two_lookups_cost_one_upstream_fetch(): void
+    {
+        $calls = 0;
+        $fetcher = static function (string $url) use (&$calls): array {
+            $calls++;
+
+            return ['Response' => 'True', 'Title' => 'Inception'];
+        };
+        $api = new OmdbApi('key', true, 0, null, $fetcher);
+        $this->neutralizeRateLimitSleep($api);
+
+        $first = $api->getByImdbId('tt1375666');
+        $second = $api->getByImdbId('tt1375666');
+
+        $this->assertIsArray($first);
+        $this->assertSame($first, $second);
+        $this->assertSame(1, $calls);
+
+        $dedup = (new \ReflectionProperty(OmdbApi::class, 'dedup'))->getValue($api);
+        $this->assertIsArray($dedup);
+        $this->assertCount(1, $dedup);
+
+        $entry = $dedup['tt1375666'] ?? null;
+        $this->assertIsArray($entry);
+        $data = $entry['data'] ?? null;
+        $this->assertIsArray($data);
+        $this->assertSame('Inception', $data['Title']);
+
+        $this->assertSame([], (new \ReflectionProperty(OmdbApi::class, 'cache'))->getValue($api));
+    }
+
+    /**
+     * [phlix-omdb-028] The memo is a window, not a permanent cache: once the
+     * stamp is older than the window, the id dispatches again.
+     */
+    public function test_dedup_window_expiry_forces_a_refetch(): void
+    {
+        $calls = 0;
+        $fetcher = static function (string $url) use (&$calls): array {
+            $calls++;
+
+            return ['Response' => 'True', 'Title' => 'Inception'];
+        };
+        $api = new OmdbApi('key', true, 0, null, $fetcher);
+        $this->neutralizeRateLimitSleep($api);
+
+        $first = $api->getByImdbId('tt1375666');
+        $this->assertIsArray($first);
+        $this->assertSame(1, $calls);
+
+        $now = (new \ReflectionMethod(OmdbApi::class, 'clock'))->invoke($api);
+        $this->assertIsFloat($now);
+        (new \ReflectionProperty(OmdbApi::class, 'dedup'))->setValue($api, [
+            'tt1375666' => [
+                'at' => $now - 1000.0,
+                'data' => ['Response' => 'True', 'Title' => 'Inception'],
+            ],
+        ]);
+
+        $refetch = $api->getByImdbId('tt1375666');
+        $this->assertIsArray($refetch);
+        $this->assertSame(2, $calls);
+    }
+
+    /**
+     * [phlix-omdb-028] Only validated successes are memoized. A rejected
+     * lookup (Response False to null) must never shield the next call — the
+     * repaired-key path [M-OMDB-11] reaches upstream on its very next read.
+     */
+    public function test_dedup_never_memoizes_a_rejected_lookup(): void
+    {
+        $calls = 0;
+        $fetcher = static function (string $url) use (&$calls): array {
+            $calls++;
+            if ($calls === 1) {
+                return ['Response' => 'False', 'Error' => 'Invalid API key.'];
+            }
+
+            return ['Response' => 'True', 'Title' => 'Inception'];
+        };
+        $api = new OmdbApi('key', true, 0, null, $fetcher);
+        $this->neutralizeRateLimitSleep($api);
+
+        $rejected = $api->getByImdbId('tt1375666');
+        $this->assertNull($rejected);
+
+        $second = $api->getByImdbId('tt1375666');
+        $this->assertIsArray($second);
+        $this->assertSame('Inception', $second['Title']);
+        $this->assertSame(2, $calls);
+
+        $dedup = (new \ReflectionProperty(OmdbApi::class, 'dedup'))->getValue($api);
+        $this->assertIsArray($dedup);
+        $this->assertCount(1, $dedup);
+        $entry = $dedup['tt1375666'] ?? null;
+        $this->assertIsArray($entry);
+        $data = $entry['data'] ?? null;
+        $this->assertIsArray($data);
+        $this->assertSame('Inception', $data['Title']);
+    }
 }

@@ -113,6 +113,32 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
     private bool $apiSelfBuilt = false;
 
     /**
+     * [phlix-omdb-019] Minimum interval between operator-visible TLS opt-out
+     * warnings. One warning per transport build used to mean a quiet log
+     * while an insecure posture stayed active — the opposite of what an
+     * escape hatch needs. The reminder now fires at most once per interval
+     * across the whole lifetime of the posture (reads through ensureApi()
+     * re-announce it), not per instance.
+     */
+    private const TLS_REMINDER_INTERVAL_SEC = 3600.0;
+
+    /**
+     * [phlix-omdb-017] Response cache + cooldown snapshot handed from a
+     * discarded self-built transport to the one that replaces it; consumed
+     * (and cleared) by the next ensureApi() build.
+     *
+     * @var array{api_key: string, cache: array<string, array<string, mixed>>, cooldown_until: int}|null
+     */
+    private ?array $pendingCarry = null;
+
+    /**
+     * [phlix-omdb-019] Monotonic instant of the last TLS opt-out warning;
+     * null when never warned. Rate-limits the reminder across transports —
+     * the throttle guards the operator's log, not an instance's life.
+     */
+    private ?float $tlsWarnedAt = null;
+
+    /**
      * @param OmdbSettings|null $settings             Initial settings (loaded from DB on enable)
      * @param LoggerInterface|null $logger            Optional PSR-3 logger
      * @param OmdbApi|null $api                       Pre-built API client (test seam)
@@ -147,14 +173,31 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
             ]);
         }
 
-        // [M-OMDB-06 minor] A rotated api_key must reach the wire: drop the
-        // self-built transport so the next read rebuilds it from the fresh
-        // settings (ensureApi() used to keep serving the client built with
-        // the old key). Constructor-injected clients belong to the caller
-        // and survive untouched.
-        if ($this->apiSelfBuilt === true) {
-            $this->api = null;
-            $this->apiSelfBuilt = false;
+        // [M-OMDB-06] + [phlix-omdb-017] Transport rebuild policy: a
+        // configure() call discards the self-built transport ONLY when one of
+        // the settings that transport actually serves changed — api key, TLS
+        // posture, or cache TTL. Unrelated writes (an `enabled` flip, a
+        // mistyped key corrected to the key already live, ...) keep the warm
+        // client and its response cache + cooldown intact; the old law
+        // discarded it on every configure call, silently re-opening quota
+        // burn after every plugin save. When a real change lands, the
+        // accumulated state is snapshotted (carryState) so the replacement
+        // transport inherits it on next build — cache slots are key-free by
+        // [phlix-omdb-016] and replay even across a rotation; the cooldown
+        // carries only with the key that earned it. Constructor-injected
+        // clients belong to the caller and survive untouched.
+        if ($this->apiSelfBuilt === true && $this->api !== null) {
+            $serves = $this->api->serves(
+                $this->settings->apiKey,
+                $this->settings->useSslVerification,
+                $this->settings->cacheTtlSeconds
+            );
+
+            if ($serves === false) {
+                $this->pendingCarry = $this->api->carryState();
+                $this->api = null;
+                $this->apiSelfBuilt = false;
+            }
         }
     }
 
@@ -206,6 +249,10 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
     private function ensureApi(): ?OmdbApi
     {
         if ($this->api !== null) {
+            // [phlix-omdb-019] Reuse path: while the opt-out posture stays
+            // active, reads re-announce it on the reminder interval.
+            $this->maybeWarnTlsPosture();
+
             return $this->api;
         }
 
@@ -219,24 +266,62 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
             return null;
         }
 
-        // [OMB-4] The TLS opt-out is an advanced escape hatch whose cost is
-        // the query-string credential travelling to any intercepting hop.
-        // Surface it once per transport build so an operator sees the
-        // posture in the logs. The text names no setting key and carries no
-        // context — nothing secret-adjacent reaches the sink.
-        if ($settings->useSslVerification === false) {
-            $this->logger?->warning(self::TLS_VERIFICATION_DISABLED_WARNING);
-        }
-
-        $this->api = new OmdbApi(
+        $api = new OmdbApi(
             apiKey: $apiKey,
             useSslVerification: $settings->useSslVerification,
             cacheTtlSeconds: $settings->cacheTtlSeconds,
             logger: $this->logger ?? new NullLogger(),
         );
+
+        // [phlix-omdb-017] A settings-driven rebuild inherits the discarded
+        // client's warm state (OmdbApi::primeCarriedState owns the split
+        // between key-free cache slots and the key-bound cooldown).
+        if ($this->pendingCarry !== null) {
+            $api->primeCarriedState($this->pendingCarry);
+            $this->pendingCarry = null;
+        }
+
+        $this->api = $api;
         $this->apiSelfBuilt = true;
 
+        // [OMB-4] + [phlix-omdb-019] The TLS opt-out is an advanced escape
+        // hatch whose cost is the query-string credential travelling to any
+        // intercepting hop. Surface it on the build path, throttled by the
+        // reminder interval, so an operator sees the posture in the logs.
+        // The text names no setting key and carries no context — nothing
+        // secret-adjacent reaches the sink.
+        $this->maybeWarnTlsPosture();
+
         return $this->api;
+    }
+
+    /**
+     * [phlix-omdb-019] Throttled TLS opt-out reminder: while the active
+     * settings turn certificate verification off, warn at most once per
+     * TLS_REMINDER_INTERVAL_SEC — on the transport build AND on every later
+     * read through ensureApi(). The throttle is deliberately tied to the
+     * posture's lifetime, not any transport instance's: discard-and-rebuild
+     * churn neither mutes nor spams the reminder.
+     *
+     * @return void
+     */
+    private function maybeWarnTlsPosture(): void
+    {
+        $settings = $this->settings ?? new OmdbSettings();
+        if ($settings->useSslVerification !== false) {
+            return;
+        }
+
+        $now = (hrtime(true) / 1_000_000_000.0);
+        if (
+            $this->tlsWarnedAt !== null
+            && ($now - $this->tlsWarnedAt) < self::TLS_REMINDER_INTERVAL_SEC
+        ) {
+            return;
+        }
+
+        $this->tlsWarnedAt = $now;
+        $this->logger?->warning(self::TLS_VERIFICATION_DISABLED_WARNING);
     }
 
     /**

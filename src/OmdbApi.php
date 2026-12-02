@@ -160,6 +160,31 @@ final class OmdbApi
     private const MAX_CACHE_ENTRY_BYTES = 64 * 1024;
 
     /**
+     * [phlix-omdb-028] Quota dedupe window for getByImdbId() in monotonic
+     * seconds — active exactly when the replay cache is DISABLED
+     * (cache_ttl_seconds = 0). It is not a cache at all but a quota stand-in
+     * for the operator who chose zero freshness: once the cache is live it
+     * answers back-to-back reads itself, and expiry is ITS law — a memo must
+     * never outlive an expired slot and suppress the required refetch. The
+     * host resolver's enrichment pass reads the SAME id twice back to back
+     * (getDetails then getImages), and with the cache disabled each read used
+     * to burn a fresh daily request for an identical body fetched
+     * microseconds earlier. Five seconds comfortably covers the inter-call
+     * gap and stays far below any freshness expectation. Only VALIDATED
+     * success envelopes are memoized: a rejected fetch (bad key, over limit,
+     * transport failure, junk shape) must never shadow the next attempt — the
+     * [M-OMDB-11 r2] repaired-key law outranks the quota saving.
+     */
+    private const DEDUP_WINDOW_SEC = 5.0;
+
+    /**
+     * [phlix-omdb-028] Ceiling on dedupe slots; the same sight-driven prune
+     * idiom as the replay cache, sized small because a call sequence only
+     * ever touches a handful of ids.
+     */
+    private const MAX_DEDUP_ENTRIES = 32;
+
+    /**
      * In-memory response cache: request slot identity
      * ({@see cacheKeyFor()} — path + params minus the apikey) => decoded JSON
      * array plus the private '_cached_at' monotonic stamp. Entry count is
@@ -170,6 +195,17 @@ final class OmdbApi
      * @var array<string, array<string, mixed>>
      */
     private array $cache = [];
+
+    /**
+     * [phlix-omdb-028] Short-window dedupe ledger for getByImdbId(): a
+     * validated success envelope (never a rejection) stamped with the
+     * monotonic clock at admission. Keyed by the id itself — the id is
+     * already canonicalized by the format gate ahead of any lookup, so no
+     * URL-slot hashing is needed here.
+     *
+     * @var array<string, array{at: float, data: array<string, mixed>}>
+     */
+    private array $dedup = [];
 
     /**
      * Monotonic seconds reading ({@see clock()} — hrtime based, not a Unix
@@ -365,6 +401,22 @@ final class OmdbApi
             return null;
         }
 
+        // [phlix-omdb-028] One upstream fetch per (id, call sequence): a
+        // validated body memoized moments ago answers the second reader of
+        // the same id (getDetails then getImages) WITHOUT dispatch. The memo
+        // stands in for a DISABLED replay cache and is never a second expiry
+        // clock: while the cache is live (ttl > 0) it owns the freshness
+        // decision itself — an expired slot MUST refetch, and the cache
+        // already shields back-to-back reads at every practical TTL.
+        // Rejections are never memoized (see the DEDUP_WINDOW_SEC law), so
+        // this can never shadow a repaired key.
+        if ($this->cacheTtlSeconds === 0) {
+            $memo = $this->dedup[$imdbId] ?? null;
+            if ($memo !== null && ($memo['at'] + self::DEDUP_WINDOW_SEC) > $this->clock()) {
+                return $memo['data'];
+            }
+        }
+
         $params = ['i' => $imdbId, 'apikey' => $this->apiKey, 'plot' => 'full'];
         $url = self::API_BASE . '/?' . http_build_query($params);
 
@@ -385,6 +437,12 @@ final class OmdbApi
         $title = $data['Title'] ?? null;
         if (is_string($title) === false || $title === '') {
             return null;
+        }
+
+        // [phlix-omdb-028] Validated success: memoize for the dedupe window
+        // (ttl=0 only — same gate as the read path above).
+        if ($this->cacheTtlSeconds === 0) {
+            $this->rememberDedup($imdbId, $data, $this->clock());
         }
 
         return $data;
@@ -1289,10 +1347,102 @@ final class OmdbApi
     /**
      * Clear the response cache.
      *
+     * Also drops the [phlix-omdb-028] dedupe ledger: a disable (and every
+     * carry-free reset) must leave zero response material resident, and the
+     * next read must be free to refetch.
+     *
      * @return void
      */
     public function clearCache(): void
     {
         $this->cache = [];
+        $this->dedup = [];
+    }
+
+    /**
+     * [phlix-omdb-028] Store a validated lookup under the dedupe window,
+     * pruning expired slots on sight and holding the entry ceiling. Inserted
+     * last so the count eviction (oldest-first) never drops the fresh entry.
+     *
+     * @param array<string, mixed> $data Validated success envelope
+     */
+    private function rememberDedup(string $imdbId, array $data, float $now): void
+    {
+        foreach ($this->dedup as $seen => $entry) {
+            if (($entry['at'] + self::DEDUP_WINDOW_SEC) <= $now) {
+                unset($this->dedup[$seen]);
+            }
+        }
+
+        if (count($this->dedup) >= self::MAX_DEDUP_ENTRIES) {
+            $oldest = array_key_first($this->dedup);
+            if ($oldest !== null) {
+                unset($this->dedup[$oldest]);
+            }
+        }
+
+        $this->dedup[$imdbId] = ['at' => $now, 'data' => $data];
+    }
+
+    /**
+     * [phlix-omdb-017] Transport fingerprint law: does THIS client serve
+     * exactly these settings? OmdbPlugin::configure() asks before discarding
+     * a self-built transport, so an unrelated settings write (an `enabled`
+     * flip, a description edit) no longer throws away the warm cache.
+     *
+     * @param string|null $apiKey             Key the next transport would be built with
+     * @param bool        $useSslVerification TLS posture the next transport would carry
+     * @param int         $cacheTtlSeconds    Cache TTL the next transport would honor
+     * @return bool True when rebuilding would produce an identical transport
+     */
+    public function serves(?string $apiKey, bool $useSslVerification, int $cacheTtlSeconds): bool
+    {
+        return $this->apiKey === $apiKey
+            && $this->useSslVerification === $useSslVerification
+            && $this->cacheTtlSeconds === $cacheTtlSeconds;
+    }
+
+    /**
+     * [phlix-omdb-017] Snapshot the accumulated transport state so a
+     * settings-driven rebuild can hand it to the fresh client through
+     * {@see primeCarriedState()} instead of losing it. The apikey travels
+     * only as the cooldown's ownership tag — cache slots are key-free by
+     * [phlix-omdb-016], so they replay under a rotated key.
+     *
+     * @return array{api_key: string, cache: array<string, array<string, mixed>>, cooldown_until: int}
+     */
+    public function carryState(): array
+    {
+        return [
+            'api_key' => $this->apiKey,
+            'cache' => $this->cache,
+            'cooldown_until' => $this->overLimitCooldownUntil,
+        ];
+    }
+
+    /**
+     * [phlix-omdb-017] Prime a freshly built transport with carried state.
+     *
+     * Split by ownership: the response cache replays across a key rotation
+     * (slots exclude the apikey by [phlix-omdb-016] — the whole point of that
+     * step), but the daily-limit cooldown belongs to the key that earned it.
+     * Rotating the key IS the operator's escape hatch from a spent quota, so
+     * the cooldown carries only when the key did not change. Live entries
+     * win slot collisions; the count ceiling is re-applied to the merge.
+     *
+     * @param array{api_key: string, cache: array<string, array<string, mixed>>, cooldown_until: int} $carry
+     */
+    public function primeCarriedState(array $carry): void
+    {
+        $this->cache = $carry['cache'] + $this->cache;
+        if (count($this->cache) > self::MAX_CACHE_ENTRIES) {
+            /** @var array<string, array<string, mixed>> $sliced */
+            $sliced = array_slice($this->cache, -self::MAX_CACHE_ENTRIES, null, true);
+            $this->cache = $sliced;
+        }
+
+        if ($carry['api_key'] === $this->apiKey) {
+            $this->overLimitCooldownUntil = max($this->overLimitCooldownUntil, $carry['cooldown_until']);
+        }
     }
 }

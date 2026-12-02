@@ -1535,4 +1535,156 @@ final class OmdbPluginTest extends TestCase
         $this->assertInstanceOf(OmdbApi::class, $method->invoke($plugin));
         $this->assertSame([], $logger->records);
     }
+
+    /**
+     * [phlix-omdb-017] Policy: configure() rebuilds a self-built transport only
+     * when a transport fingerprint (API key, TLS posture, cache TTL) actually
+     * changed. A save that merely touches unrelated keys keeps the SAME client
+     * alive — with its response cache. The old law discarded it on every
+     * configure call, silently re-opening quota burn after every plugin save.
+     */
+    public function test_configure_keeps_the_self_built_transport_when_fingerprint_unchanged(): void
+    {
+        $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'key'));
+        $ensure = new \ReflectionMethod(OmdbPlugin::class, 'ensureApi');
+        $warm = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $warm);
+
+        $seed = [
+            'slot-a' => ['Response' => 'True', 'Title' => 'Inception', '_cached_at' => 1.0],
+        ];
+        (new \ReflectionProperty(OmdbApi::class, 'cache'))->setValue($warm, $seed);
+
+        $plugin->configure(['enabled' => false, 'api_key' => 'key']);
+
+        $again = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $again);
+        $this->assertSame($warm, $again);
+        $this->assertSame($seed, (new \ReflectionProperty(OmdbApi::class, 'cache'))->getValue($again));
+    }
+
+    /**
+     * [phlix-omdb-017] Rebuild split: cache slots are key-free identity
+     * ([phlix-omdb-016]) so they replay across a rotated key; the cooldown was
+     * EARNED by the old key's quota and must die with it — a repaired key gets
+     * a fresh dispatch, never a borrowed timeout.
+     */
+    public function test_configure_rotating_the_key_carries_the_cache_but_not_the_cooldown(): void
+    {
+        $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'first_key'));
+        $ensure = new \ReflectionMethod(OmdbPlugin::class, 'ensureApi');
+        $warm = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $warm);
+
+        $seed = [
+            'slot-a' => ['Response' => 'True', 'Title' => 'Inception', '_cached_at' => 1.0],
+        ];
+        (new \ReflectionProperty(OmdbApi::class, 'cache'))->setValue($warm, $seed);
+        (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->setValue($warm, time() + 7200);
+
+        $plugin->configure(['enabled' => true, 'api_key' => 'second_key']);
+
+        $replacement = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $replacement);
+        $this->assertNotSame($warm, $replacement);
+        $this->assertSame($seed, (new \ReflectionProperty(OmdbApi::class, 'cache'))->getValue($replacement));
+        $this->assertSame(0, (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($replacement));
+    }
+
+    /**
+     * [phlix-omdb-017] A TTL-only change still rebuilds (the new staleness law
+     * must bind), but the same key earned the cooldown, so it carries onto the
+     * replacement transport.
+     */
+    public function test_configure_changing_only_the_ttl_carries_cache_and_cooldown(): void
+    {
+        $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'first_key'));
+        $ensure = new \ReflectionMethod(OmdbPlugin::class, 'ensureApi');
+        $warm = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $warm);
+
+        $seed = [
+            'slot-a' => ['Response' => 'True', 'Title' => 'Inception', '_cached_at' => 1.0],
+        ];
+        $cooldown = time() + 7200;
+        (new \ReflectionProperty(OmdbApi::class, 'cache'))->setValue($warm, $seed);
+        (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->setValue($warm, $cooldown);
+
+        $plugin->configure(['enabled' => true, 'api_key' => 'first_key', 'cache_ttl_seconds' => 60]);
+
+        $replacement = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $replacement);
+        $this->assertNotSame($warm, $replacement);
+        $this->assertSame($seed, (new \ReflectionProperty(OmdbApi::class, 'cache'))->getValue($replacement));
+        $this->assertSame(
+            $cooldown,
+            (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($replacement)
+        );
+    }
+
+    /**
+     * [phlix-omdb-019] The TLS opt-out is no longer a once-per-transport-build
+     * notice: while the posture stays active it re-announces itself on the
+     * reminder interval — and the throttle keeps back-to-back reads silent.
+     */
+    public function test_tls_warning_reminds_again_after_the_interval(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $plugin = new OmdbPlugin(
+            new OmdbSettings(enabled: true, apiKey: 'key', useSslVerification: false),
+            $logger
+        );
+        $ensure = new \ReflectionMethod(OmdbPlugin::class, 'ensureApi');
+        $interval = (new \ReflectionClass(OmdbPlugin::class))->getConstant('TLS_REMINDER_INTERVAL_SEC');
+        $this->assertIsFloat($interval);
+
+        $ensure->invoke($plugin);
+        $this->assertCount(1, $logger->records);
+
+        $ensure->invoke($plugin);
+        $this->assertCount(1, $logger->records);
+
+        $rewind = new \ReflectionProperty(OmdbPlugin::class, 'tlsWarnedAt');
+        $rewind->setValue($plugin, (hrtime(true) / 1_000_000_000.0) - $interval - 10.0);
+
+        $ensure->invoke($plugin);
+        $this->assertCount(2, $logger->records);
+        $this->assertSame(\Psr\Log\LogLevel::WARNING, $logger->records[1][0] ?? null);
+        $this->assertSame(OmdbPlugin::TLS_VERIFICATION_DISABLED_WARNING, $logger->records[1][1] ?? null);
+    }
+
+    /**
+     * [phlix-omdb-028] End-to-end quota shield: with cache_ttl_seconds=0 the
+     * response cache admits nothing, so getDetails + getImages of the same id
+     * must still cost exactly ONE upstream fetch — the dedup window owns the
+     * job the cache cannot.
+     */
+    public function test_get_details_and_get_images_dedupe_to_one_upstream_fetch_at_ttl_zero(): void
+    {
+        $calls = 0;
+        $fetcher = static function (string $url) use (&$calls): array {
+            $calls++;
+
+            return [
+                'Response' => 'True',
+                'Title' => 'Inception',
+                'Poster' => 'https://m.media-amazon.com/x.jpg',
+            ];
+        };
+        $api = new OmdbApi('key', true, 0, null, $fetcher);
+        $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'key'), null, $api);
+
+        $details = $plugin->getDetails('tt1375666');
+        $images = $plugin->getImages('tt1375666');
+
+        $this->assertSame('Inception', $details['title'] ?? null);
+
+        $poster = $images['poster'] ?? null;
+        $this->assertIsArray($poster);
+        $row = $poster[0] ?? null;
+        $this->assertIsArray($row);
+        $this->assertSame('https://m.media-amazon.com/x.jpg', $row['url'] ?? null);
+
+        $this->assertSame(1, $calls, 'ttl=0 must not double-burn quota between getDetails and getImages');
+    }
 }
