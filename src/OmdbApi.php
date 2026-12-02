@@ -85,13 +85,14 @@ final class OmdbApi
     private const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
     /**
-     * Class name the Swoole event adapter carries in
-     * {@see \Workerman\Worker}::$eventLoopClass when the host runs
-     * `Worker::$eventLoopClass = Workerman\Events\Swoole` (set in production
-     * at phlix-server start.php). Compared as a STRING so this file never
-     * loads — or requires — ext-swoole [PG-194].
+     * Class name the Fiber-driven (Revolt) event adapter carries in
+     * {@see \Workerman\Worker}::$eventLoopClass. This is the ONLY loop whose
+     * sleep yields to the event loop itself, so it is the only one under
+     * which the {@see waitForResponse()} spin can ever observe an async
+     * completion. Compared as a STRING so this file never loads — or
+     * requires — the class or ext-swoole [M-OMDB-13, phlix-omdb-001].
      */
-    private const SWOOLE_EVENT_LOOP_CLASS = 'Workerman\\Events\\Swoole';
+    private const FIBER_EVENT_LOOP_CLASS = 'Workerman\\Events\\Fiber';
 
     /**
      * Minimum interval between API requests in seconds (rate protection).
@@ -192,6 +193,17 @@ final class OmdbApi
     private \Closure $curlTransport;
 
     /**
+     * Monotonic-seconds seam behind the {@see waitForResponse()} deadline.
+     * Defaults to the same hrtime source the rate limiter uses; tests
+     * substitute a fast-forwarding clock so the time bound is assertable
+     * deterministically without an 11-second wall [phlix-omdb-018].
+     *
+     * @var \Closure(): float
+     * @internal Tests only.
+     */
+    private \Closure $waitClock;
+
+    /**
      * @param string $apiKey OMDb API key
      * @param bool $useSslVerification Whether to verify TLS certificates
      * @param int $cacheTtlSeconds Cache TTL in seconds (0 = disabled)
@@ -206,6 +218,7 @@ final class OmdbApi
         ?\Closure $jsonFetcher = null,
     ) {
         $this->jsonFetcher = $jsonFetcher;
+        $this->waitClock = fn(): float => $this->clock();
         $this->curlTransport = function (string $url): array {
             return $this->performCurlRequest($url);
         };
@@ -529,10 +542,13 @@ final class OmdbApi
             return $this->admitResponse($response, $url, $cacheKey);
         }
 
-        // [PG-194] Event-loop TLS law: under the Swoole adapter, the async
-        // client's TLS reads stall after the handshake, so every https cache
-        // miss would burn the full timeout and die. Reroute to the bounded
-        // blocking cURL transport instead of letting it false-timeout.
+        // [PG-194, phlix-omdb-001] Event-loop transport law: the async arm
+        // only delivers while the running loop pumps during the wait spin.
+        // Under the Swoole adapter TLS reads stall after the handshake, and
+        // on every non-Fiber loop the sleep never yields to it at all — so
+        // an https cache miss would burn the full timeout and die. Reroute
+        // to the bounded blocking cURL transport instead of letting it
+        // false-timeout.
         if ($this->requiresBlockingCurl($url) === true) {
             $response = $this->httpGetJsonCurl($url);
 
@@ -833,13 +849,15 @@ final class OmdbApi
      * whole pinned lock (S440 audit-gate churn) — owner-gated, deliberately
      * not done in a fix lane; the seam tests pin this file's neutrality.
      *
-     * [PG-194] The contract has a LOOP half, not just a class surface: even
-     * where the API matches, async https only completes while the running
-     * event loop actually delivers TLS reads. Under the Swoole adapter the
-     * host runs in production it never does (see
-     * {@see requiresBlockingCurl()}), so correctness there rides the bounded
-     * blocking cURL seam — ext-curl is declared in composer.json because
-     * this arm is no longer optional on the live host.
+     * [PG-194, phlix-omdb-001] The contract has a LOOP half, not just a
+     * class surface: even where the API matches, async https only completes
+     * while the running event loop actually pumps during the wait spin. On
+     * the Swoole adapter TLS reads stall after the handshake, and on every
+     * loop other than the Fiber-driven one the sleep never yields to it at
+     * all (see {@see requiresBlockingCurl()}), so correctness outside that
+     * one loop rides the bounded blocking cURL seam — ext-curl is declared
+     * in composer.json because this arm is no longer optional on the live
+     * host.
      *
      * [PG-193] TLS posture rides the constructor-level `context` key, which
      * both generations read for every https connection: lock v1
@@ -921,24 +939,30 @@ final class OmdbApi
     /**
      * Whether the current event loop forces the blocking cURL transport.
      *
-     * [PG-194] The estate event-loop TLS law (phlix-server
-     * src/Common/Http/EventLoopTls.php): under
-     * `Worker::$eventLoopClass = Workerman\Events\Swoole`, client-side TLS
-     * streams stall after the handshake — Swoole's epoll watches the raw fd
-     * while OpenSSL buffers the response bytes internally, so the read
-     * callback never fires. Production pins that adapter (server start.php),
-     * which made this plugin's async-only https dispatch structurally dead on
-     * the live host: every cache-miss lookup burned HTTP_TIMEOUT_SEC and died
-     * with a transport error. Detection mirrors the host helper's own
-     * comparison (a plain string check of $eventLoopClass — ext-swoole is
-     * never loaded here), and every server-side HTTP client that crosses this
-     * boundary answers it with a bounded blocking cURL fetch; this one now
-     * does too. Blocking the worker is the registered, measured posture: a
-     * bounded ≤HTTP_TIMEOUT_SEC stall on a low-frequency, quota-paced
-     * enrichment call (paced by this plugin's own cooldown; the host-side
-     * ~90s SourceRateLimiter spacing is belt code not present in any
-     * released server tag — see the class header [phlix-omdb-008]) beats a
-     * request that can never complete.
+     * [phlix-omdb-001] The async arm is only structurally able to complete
+     * when the wait spin inside {@see waitForResponse()} yields to the very
+     * loop that delivers the response. The vendored host loop contract
+     * (workerman v5 Timer::sleep) switches on
+     * {@see \Workerman\Worker}::$eventLoopClass: only the Fiber/Revolt
+     * adapter resumes the tick cooperatively while pumping its own stream
+     * watchers; the Swoole adapter sleeps but its TLS reads stall after the
+     * handshake (the estate event-loop TLS law, [PG-194], phlix-server
+     * src/Common/Http/EventLoopTls.php — and production pins Swoole at
+     * phlix-server start.php); every other value — empty (a v4 worker or a
+     * bare test bench, where Timer::sleep does not even exist), plain
+     * Select, Ev, Event, Swow — falls through to a raw usleep that never
+     * pumps at all. On any of those, an https cache miss used to select the
+     * async arm, burn HTTP_TIMEOUT_SEC plus the +1 s backstop inside a spin
+     * no callback could ever interrupt, and die null. So the async arm is
+     * now admitted on exactly one loop class and every other https dispatch
+     * reroutes to the bounded blocking cURL transport. Detection stays a
+     * plain string check of $eventLoopClass — the class is never loaded and
+     * ext-swoole is never required here [M-OMDB-13]. Blocking the worker is
+     * the registered, measured posture: a bounded ≤HTTP_TIMEOUT_SEC stall
+     * on a low-frequency, quota-paced enrichment call (paced by this
+     * plugin's own cooldown; the host-side ~90s SourceRateLimiter spacing
+     * is belt code not present in any released server tag — see the class
+     * header [phlix-omdb-008]) beats a request that can never complete.
      */
     private function requiresBlockingCurl(string $url): bool
     {
@@ -946,9 +970,9 @@ final class OmdbApi
             return false;
         }
 
-        // A leading backslash (`\Workerman\Events\Swoole`) names the same
-        // class; normalise it so detection cannot be silently bypassed.
-        return ltrim((string) Worker::$eventLoopClass, '\\') === self::SWOOLE_EVENT_LOOP_CLASS;
+        // A leading backslash (`\Workerman\Events\Fiber`) names the same
+        // class; normalise it so the loop check cannot be silently bypassed.
+        return ltrim((string) Worker::$eventLoopClass, '\\') !== self::FIBER_EVENT_LOOP_CLASS;
     }
 
     /**
@@ -1116,21 +1140,26 @@ final class OmdbApi
      * Every tick goes through the shared {@see $timerSleep} seam — the one
      * sleep choke the host controls (cooperative Timer::sleep on v5) and
      * tests neutralize. A raw usleep here bypassed that choke and blocked
-     * the worker instead of yielding. The $waited counter is what enforces
-     * the timeout bound; with the seam neutralized (tests) the loop drains
-     * instantly, and with it honoring time (host) the bound tracks the
-     * deadline the transport itself was configured with.
+     * the worker instead of yielding.
+     *
+     * [phlix-omdb-018] The bound is honest wall time: the deadline is
+     * derived once from the monotonic {@see $waitClock} (hrtime) and
+     * re-checked every tick, so a loop that delivers its sleep late can no
+     * longer stretch the block far past the advertised HTTP_TIMEOUT_SEC +
+     * 1 s — the old per-tick `+= 0.01` counter only bounded the number of
+     * spins, not the time they took. Tests neutralize the tick seam and
+     * still drain instantly because they substitute a matching $waitClock;
+     * un-neutralized, the exit is within one tick of the real deadline the
+     * transport itself was configured with.
      *
      * @param array<string, mixed> $state Shared state array
      */
     private function waitForResponse(array &$state): void
     {
-        $maxWait = self::HTTP_TIMEOUT_SEC + 1.0;
-        $waited = 0.0;
+        $deadline = ($this->waitClock)() + self::HTTP_TIMEOUT_SEC + 1.0;
 
-        while ($state['done'] === false && $waited < $maxWait) {
+        while ($state['done'] === false && ($this->waitClock)() < $deadline) {
             ($this->timerSleep)(0.01); // 10ms tick through the seam
-            $waited += 0.01;
         }
     }
 
