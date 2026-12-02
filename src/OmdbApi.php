@@ -139,7 +139,33 @@ final class OmdbApi
     private const UTC_DAY_SECONDS = 86400;
 
     /**
-     * In-memory response cache: md5(url) => decoded JSON array.
+     * [phlix-omdb-006] Hard ceiling on the number of replay-cache entries a
+     * single long-lived worker may retain. Uncapped, every cacheable envelope
+     * this process ever saw stayed resident for the life of the process. The
+     * admission path evicts least-recently-used entries past this count.
+     * Sized generously for a hot enrichment day: a real title envelope is a
+     * few KB, so 256 entries are typically well under 1 MiB even at the
+     * per-entry ceiling below.
+     */
+    private const MAX_CACHE_ENTRIES = 256;
+
+    /**
+     * [phlix-omdb-006] Per-entry admission ceiling in serialized bytes. The
+     * transport already refuses >4 MiB bodies; this bounds what the cache
+     * RETAINS: an eligible envelope larger than the ceiling (a stitched or
+     * hostile upstream payload) is refused admission — returned to the caller,
+     * never stored. Admission refusal keeps memory bounded without altering
+     * any caller-visible shape.
+     */
+    private const MAX_CACHE_ENTRY_BYTES = 64 * 1024;
+
+    /**
+     * In-memory response cache: request slot identity
+     * ({@see cacheKeyFor()} — path + params minus the apikey) => decoded JSON
+     * array plus the private '_cached_at' monotonic stamp. Entry count is
+     * capped at MAX_CACHE_ENTRIES with least-recently-used eviction; entries
+     * are swept when read past their TTL and when pruned at write.
+     * [phlix-omdb-005/006/016/021]
      *
      * @var array<string, array<string, mixed>>
      */
@@ -508,19 +534,33 @@ final class OmdbApi
      *
      * @param string $url Absolute OMDb API URL
      * @return array<string, mixed>|null Decoded JSON or null on failure.
-     *         Cache bookkeeping ('_cached_at') is stamped on the stored copy
-     *         only — miss-path and hit-path returns have identical shape.
+     *         Cache bookkeeping ('_cached_at') never reaches a caller: it is
+     *         stamped on the stored copy only, and any upstream-supplied copy
+     *         is stripped at admission ([phlix-omdb-021]) — miss-path and
+     *         hit-path returns have identical shape.
      */
     private function httpGetJson(string $url): ?array
     {
-        $cacheKey = md5($url);
+        $cacheKey = $this->cacheKeyFor($url);
         if ($this->cacheTtlSeconds > 0 && isset($this->cache[$cacheKey])) {
             $cached = $this->cache[$cacheKey];
             if (($cached['_cached_at'] ?? 0) > ($this->clock() - $this->cacheTtlSeconds)) {
+                // [phlix-omdb-006] LRU touch: a hit re-inserts the entry so
+                // insertion order tracks recency, and the count ceiling evicts
+                // from the opposite (least-recently-used) end.
+                unset($this->cache[$cacheKey]);
+                $this->cache[$cacheKey] = $cached;
                 unset($cached['_cached_at']);
                 /** @var array<string, mixed> $cached */
                 return $cached;
             }
+
+            // [phlix-omdb-006] An expired entry is unset where it is consulted.
+            // It used to be merely bypassed: if the refetch then produced
+            // anything the admission law rejects (transport null, over-limit,
+            // non-cacheable envelope), the dead body stayed resident with no
+            // further sweep guaranteed.
+            unset($this->cache[$cacheKey]);
         }
 
         // Cache hits above cost zero quota; misses during a cooldown must not
@@ -687,7 +727,8 @@ final class OmdbApi
      * client's existing silent-null failure taxonomy while the warning log
      * keeps it distinguishable from a real not-found. What may reach the
      * cache at all is the envelope-eligibility law in
-     * {@see isCacheableEnvelope()}.
+     * {@see isCacheableEnvelope()}, bounded by the entry-count and
+     * entry-size ceilings documented at their constants ([phlix-omdb-006]).
      *
      * @param array<string, mixed>|null $response Decoded JSON body or null
      * @param string $url Request URL, for the log surface
@@ -699,6 +740,15 @@ final class OmdbApi
         if ($response === null) {
             return null;
         }
+
+        // [phlix-omdb-021] Strip any upstream-supplied cache stamp BEFORE any
+        // admission decision: '_cached_at' is private storage bookkeeping, so a
+        // fresh response must never carry it — an upstream (or transparent
+        // proxy) injecting the key would hand the caller a shape the replay
+        // hit-path never produces. With the strip here, the stamp written below
+        // is the only one the stored copy ever holds, and the value a hostile
+        // body supplied can neither leak outward nor steer eviction inward.
+        unset($response['_cached_at']);
 
         if (self::isOverLimitEnvelope($response)) {
             $this->armOverLimitCooldown($url);
@@ -712,7 +762,8 @@ final class OmdbApi
             // envelope exactly as decoded, so fresh-miss and replay-hit
             // returns have identical shape (the miss path used to leak the
             // stamp). Expired entries are evicted at write time (entries
-            // merely bypassed on read used to leak until process death).
+            // merely bypassed on read used to leak until process death;
+            // the read path now sweeps them at sight too — [phlix-omdb-006]).
             $now = $this->clock();
             $deadline = $now - $this->cacheTtlSeconds;
             foreach ($this->cache as $key => $entry) {
@@ -723,14 +774,76 @@ final class OmdbApi
 
             $stamped = $response;
             $stamped['_cached_at'] = $now;
-            $this->cache[$cacheKey] = $stamped;
+
+            // [phlix-omdb-006] Byte-size ceiling: refusal of admission, never
+            // refusal of the response — oversized envelopes flow to the
+            // caller and simply do not occupy the cache.
+            if (strlen(serialize($stamped)) <= self::MAX_CACHE_ENTRY_BYTES) {
+                // Re-insert at the recency end even when the slot somehow
+                // still exists (a write is a use, same touch law as a hit).
+                unset($this->cache[$cacheKey]);
+                $this->cache[$cacheKey] = $stamped;
+
+                // [phlix-omdb-006] Entry-count ceiling: evict from the
+                // least-recently-used end until back under the cap.
+                while (count($this->cache) > self::MAX_CACHE_ENTRIES) {
+                    $oldest = array_key_first($this->cache);
+                    if ($oldest === null) {
+                        break;
+                    }
+
+                    unset($this->cache[$oldest]);
+                }
+            }
         }
 
         return $response;
     }
 
     /**
+     * [phlix-omdb-016] Cache-slot identity: the request's STABLE half —
+     * path plus query parameters minus the apikey, order-normalized.
+     *
+     * The apikey rides the query string, so the old md5(url) hashed it: every
+     * key rotation re-keyed the whole cache and cold-started it, even though
+     * OMDb returns the same body for the same request under any valid key. The
+     * key stays in the outbound URL (where it belongs) and out of the slot
+     * identity (where it never belonged). This client dials exactly one origin
+     * ({@see API_HOST}), so path + params uniquely identify a request.
+     *
+     * @param string $url Absolute OMDb API URL
+     */
+    private function cacheKeyFor(string $url): string
+    {
+        $path = parse_url($url, PHP_URL_PATH);
+        $query = parse_url($url, PHP_URL_QUERY);
+
+        $segments = (is_string($query) && $query !== '') ? explode('&', $query) : [];
+        $stable = [];
+        foreach ($segments as $segment) {
+            $name = explode('=', $segment, 2)[0];
+            if (strcasecmp(rawurldecode($name), 'apikey') === 0) {
+                continue;
+            }
+
+            $stable[] = $segment;
+        }
+
+        sort($stable);
+
+        return md5((is_string($path) ? $path : '') . '?' . implode('&', $stable));
+    }
+
+    /**
      * Whether a decoded envelope may enter the replay cache.
+     *
+     * [phlix-omdb-005] Default-deny law: admission requires POSITIVE proof of
+     * what the envelope means — only `Response: 'True'` payloads, and within
+     * `Response: 'False'` only the per-title "not found" family. A body
+     * missing the Response key, or carrying a junk (missing-family,
+     * non-string) value for it, proves nothing, so it never enters the cache.
+     * The old law defaulted every non-'False' shape to cacheable, storing
+     * unprovable bodies as if they were URL-stable truth.
      *
      * Only URL-stable truth survives a replay. Success payloads keep the
      * long-TTL design; among negatives (over-limit ones never reach here)
@@ -750,8 +863,18 @@ final class OmdbApi
      */
     private static function isCacheableEnvelope(array $data): bool
     {
-        if (($data['Response'] ?? '') !== 'False') {
+        $response = $data['Response'] ?? null;
+
+        if (is_string($response) === false) {
+            return false;
+        }
+
+        if ($response === 'True') {
             return true;
+        }
+
+        if ($response !== 'False') {
+            return false;
         }
 
         $error = $data['Error'] ?? null;

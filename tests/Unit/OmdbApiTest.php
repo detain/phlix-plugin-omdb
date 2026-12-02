@@ -945,6 +945,297 @@ final class OmdbApiTest extends TestCase
     }
 
     /**
+     * [phlix-omdb-005] Default-deny law: a body that never states what it
+     * is (no Response member) proves nothing and must not enter the replay
+     * cache — the old law defaulted every non-'False' shape to cacheable,
+     * storing unprovable bodies as if they were URL-stable truth. The
+     * caller-visible shape of each method is unchanged; only admission moves.
+     */
+    public function test_body_without_response_key_is_never_cached(): void
+    {
+        $searchBody = ['Search' => [['imdbID' => 'tt1375666', 'Title' => 'Inception']]];
+        $api = new OmdbApi('key', true, 3600, null, static fn (string $url): array => $searchBody);
+
+        $items = $api->search('Inception');
+
+        $this->assertCount(1, $items, 'the search path still returns decoded items');
+
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+        $this->assertSame([], $cache->getValue($api), 'a Response-less search body must not be cached');
+
+        $details = new OmdbApi(
+            'key',
+            true,
+            3600,
+            null,
+            static fn (string $url): array => ['Title' => 'Inception']
+        );
+        $this->assertNull($details->getByImdbId('tt1375666'));
+        $this->assertSame([], $cache->getValue($details), 'a Response-less details body must not be cached');
+    }
+
+    /**
+     * [phlix-omdb-006] Sweep-at-sight: an expired entry used to be merely
+     * bypassed — when the refetch then produced nothing the admission law
+     * stores (here a transport null), the dead body stayed resident for the
+     * life of the process. The read path now unsets it where it is consulted.
+     */
+    public function test_expired_cache_entry_is_unset_on_the_read_path(): void
+    {
+        $calls = 0;
+        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$calls): ?array {
+            $calls++;
+
+            return $calls === 1 ? ['Response' => 'True', 'Title' => 'Inception'] : null;
+        });
+        $this->neutralizeRateLimitSleep($api);
+
+        $this->assertNotNull($api->getByImdbId('tt1375666'));
+
+        $clock = new \ReflectionMethod(OmdbApi::class, 'clock');
+        $clock->setAccessible(true);
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+
+        $entries = $cache->getValue($api);
+        if (!is_array($entries)) {
+            $this->fail('the cache seam must hold an array of entries');
+        }
+        $key = array_key_first($entries);
+        $this->assertIsString($key, 'the first call must have populated the cache');
+        $entry = $entries[$key];
+        if (!is_array($entry)) {
+            $this->fail('each cached entry must be an array');
+        }
+        $now = $clock->invoke($api);
+        if (!is_float($now)) {
+            $this->fail('clock() seam must return a float');
+        }
+        $entry['_cached_at'] = $now - 3610.0;
+        $entries[$key] = $entry;
+        $cache->setValue($api, $entries);
+
+        $this->assertNull($api->getByImdbId('tt1375666'), 'the failed refetch must present as null');
+        $this->assertSame(2, $calls);
+        $this->assertSame([], $cache->getValue($api), 'the expired slot must be swept at the read, not bypassed');
+    }
+
+    /**
+     * [phlix-omdb-016] The apikey rode the cache-key hash, so every key
+     * rotation re-keyed (and cold-started) the whole cache even though OMDb
+     * answers the same body for the same request under any valid key. Slot
+     * identity is now the stable half of the request: path + params minus
+     * apikey, order-normalized.
+     */
+    public function test_rotated_apikey_resolves_to_the_same_cache_slot(): void
+    {
+        $base = (new \ReflectionClass(OmdbApi::class))->getConstant('API_BASE');
+        if (!is_string($base)) {
+            $this->fail('API_BASE seam must be a string');
+        }
+
+        $calls = 0;
+        $api = new OmdbApi('brand-new-key', true, 3600, null, static function (string $url) use (&$calls): array {
+            $calls++;
+
+            return ['Response' => 'True', 'Title' => 'Fresh'];
+        });
+
+        $keyFor = new \ReflectionMethod(OmdbApi::class, 'cacheKeyFor');
+        $keyFor->setAccessible(true);
+
+        $urlFor = static fn (string $key): string => $base . '/?'
+            . http_build_query(['i' => 'tt1375666', 'apikey' => $key, 'plot' => 'full']);
+
+        $oldSlot = $keyFor->invoke($api, $urlFor('rotated-out-key'));
+        $newSlot = $keyFor->invoke($api, $urlFor('brand-new-key'));
+        if (!is_string($oldSlot) || !is_string($newSlot)) {
+            $this->fail('cacheKeyFor() seam must return a string slot');
+        }
+        $this->assertSame($oldSlot, $newSlot, 'the apikey value must not steer slot identity');
+
+        $shuffled = $keyFor->invoke(
+            $api,
+            $base . '/?' . http_build_query(['plot' => 'full', 'apikey' => 'x', 'i' => 'tt1375666'])
+        );
+        if (!is_string($shuffled)) {
+            $this->fail('cacheKeyFor() seam must return a string slot');
+        }
+        $this->assertSame($newSlot, $shuffled, 'parameter order must not steer slot identity');
+
+        $otherId = $keyFor->invoke(
+            $api,
+            $base . '/?' . http_build_query(['i' => 'tt0816692', 'apikey' => 'brand-new-key', 'plot' => 'full'])
+        );
+        if (!is_string($otherId)) {
+            $this->fail('cacheKeyFor() seam must return a string slot');
+        }
+        $this->assertNotSame($newSlot, $otherId, 'a different title must keep its own slot');
+
+        $otherPlot = $keyFor->invoke(
+            $api,
+            $base . '/?' . http_build_query(['i' => 'tt1375666', 'apikey' => 'brand-new-key'])
+        );
+        if (!is_string($otherPlot)) {
+            $this->fail('cacheKeyFor() seam must return a string slot');
+        }
+        $this->assertNotSame($newSlot, $otherPlot, 'plot must still differentiate slots');
+
+        // Behavior end: the entry stored under the retired key replays for
+        // the instance holding the new key (one process after a rotation).
+        $clock = new \ReflectionMethod(OmdbApi::class, 'clock');
+        $clock->setAccessible(true);
+        $now = $clock->invoke($api);
+        if (!is_float($now)) {
+            $this->fail('clock() seam must return a float');
+        }
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+        $cache->setValue($api, [$oldSlot => ['Response' => 'True', 'Title' => 'Inception', '_cached_at' => $now]]);
+
+        $record = $api->getByImdbId('tt1375666');
+
+        $this->assertIsArray($record);
+        $this->assertSame('Inception', $record['Title']);
+        $this->assertSame(0, $calls, 'a rotated key must replay the entry the previous key stored');
+    }
+
+    /**
+     * [phlix-omdb-021] '_cached_at' is private storage bookkeeping. A hostile
+     * (or transparent-proxy-mutated) body carrying the key used to travel
+     * outward to the caller on the miss path, and a far-future injected stamp
+     * pinned the replay entry as forever fresh. The strip runs before any
+     * admission decision; the stamp on the stored copy is always this
+     * client's own clock.
+     */
+    public function test_injected_cached_at_stamp_is_stripped_on_admission(): void
+    {
+        $hostile = ['Response' => 'True', 'Title' => 'Inception', '_cached_at' => 9999999999.0];
+        $api = new OmdbApi('key', true, 3600, null, static fn (string $url): array => $hostile);
+
+        $fresh = $api->getByImdbId('tt1375666');
+
+        $this->assertIsArray($fresh);
+        $this->assertArrayNotHasKey('_cached_at', $fresh, 'the miss path must never carry an upstream stamp outward');
+        $this->assertSame(['Response' => 'True', 'Title' => 'Inception'], $fresh);
+
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+        $entries = $cache->getValue($api);
+        if (!is_array($entries)) {
+            $this->fail('the cache seam must hold an array of entries');
+        }
+        $entry = $entries[array_key_first($entries)] ?? null;
+        if (!is_array($entry)) {
+            $this->fail('the first call must have populated a single entry');
+        }
+        $stamp = $entry['_cached_at'] ?? null;
+        if (!is_float($stamp)) {
+            $this->fail('the stored copy must carry the client-owned float stamp');
+        }
+        $this->assertLessThan(9999999999.0, $stamp, 'an injected stamp must not survive into storage');
+
+        $replay = $api->getByImdbId('tt1375666');
+        $this->assertSame($fresh, $replay, 'miss-path and hit-path returns must have identical shape');
+
+        $bare = new OmdbApi('key', true, 0, null, static fn (string $url): array => $hostile);
+        $direct = $bare->getByImdbId('tt1375666');
+        $this->assertIsArray($direct);
+        $this->assertArrayNotHasKey('_cached_at', $direct, 'the ttl-zero path is stripped too');
+    }
+
+    /**
+     * [phlix-omdb-006] Entry-count ceiling: the replay cache used to grow
+     * one slot per distinct URL for the life of the resident worker — an
+     * unbounded memory claim on a plugin that answers arbitrary queries.
+     * Insertion order is recency (hits touch), and the ceiling evicts from
+     * the least-recently-used end.
+     */
+    public function test_count_ceiling_evicts_least_recently_used_cache_entry(): void
+    {
+        $max = (new \ReflectionClass(OmdbApi::class))->getConstant('MAX_CACHE_ENTRIES');
+        if (!is_int($max) || $max < 2) {
+            $this->fail('MAX_CACHE_ENTRIES seam must be an int >= 2');
+        }
+
+        $calls = 0;
+        $api = new OmdbApi('key', true, 3600, null, static function (string $url) use (&$calls): array {
+            $calls++;
+
+            return ['Response' => 'True', 'Title' => 'Film'];
+        });
+        $this->neutralizeRateLimitSleep($api);
+
+        $ids = [];
+        for ($n = 0; $n < $max; $n++) {
+            $ids[] = 'tt' . str_pad((string) (1000000 + $n), 7, '0', STR_PAD_LEFT);
+            $this->assertIsArray($api->getByImdbId($ids[$n]));
+        }
+
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+        $entries = $cache->getValue($api);
+        if (!is_array($entries)) {
+            $this->fail('the cache seam must hold an array of entries');
+        }
+        $this->assertCount($max, $entries, 'filling exactly to the ceiling must evict nothing');
+
+        // Touch the oldest slot (a hit is a use: it moves to the recency
+        // end), then push one entry past the ceiling.
+        $this->assertIsArray($api->getByImdbId($ids[0]));
+        $overflow = 'tt' . str_pad((string) (1000000 + $max), 7, '0', STR_PAD_LEFT);
+        $this->assertIsArray($api->getByImdbId($overflow));
+        $this->assertSame($max + 1, $calls);
+
+        $entries = $cache->getValue($api);
+        if (!is_array($entries)) {
+            $this->fail('the cache seam must hold an array of entries');
+        }
+        $this->assertCount($max, $entries, 'the count ceiling must hold after the overflow insert');
+
+        // Behaviorally: the touched entry, the last insert, and the overflow
+        // replay; only the true least-recently-used entry was evicted.
+        $before = $calls;
+        $this->assertIsArray($api->getByImdbId($ids[0]));
+        $this->assertIsArray($api->getByImdbId($ids[$max - 1]));
+        $this->assertIsArray($api->getByImdbId($overflow));
+        $this->assertSame($before, $calls, 'surviving slots must replay without dispatch');
+
+        $this->assertIsArray($api->getByImdbId($ids[1]));
+        $this->assertSame($before + 1, $calls, 'the least-recently-used slot must have been evicted');
+    }
+
+    /**
+     * [phlix-omdb-006] Byte-size ceiling: admission refusal, never response
+     * refusal — an oversized envelope flows to the caller untouched and
+     * simply does not occupy the replay cache.
+     */
+    public function test_oversized_envelope_is_refused_admission_but_still_returned(): void
+    {
+        $cap = (new \ReflectionClass(OmdbApi::class))->getConstant('MAX_CACHE_ENTRY_BYTES');
+        if (!is_int($cap) || $cap < 1024) {
+            $this->fail('MAX_CACHE_ENTRY_BYTES seam must be an int >= 1024');
+        }
+
+        $big = str_repeat('x', $cap + 1024);
+        $api = new OmdbApi('key', true, 3600, null, static fn (string $url): array => [
+            'Response' => 'True',
+            'Title' => 'Inception',
+            'Plot' => $big,
+        ]);
+
+        $result = $api->getByImdbId('tt1375666');
+
+        $this->assertIsArray($result);
+        $this->assertSame($big, $result['Plot'], 'oversized bodies must still reach the caller');
+
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+        $this->assertSame([], $cache->getValue($api), 'the oversized entry must be refused admission');
+    }
+
+    /**
      * Test that getByImdbId passes 'plot' => 'full' parameter.
      */
     public function test_get_by_imdb_id_requests_full_plot(): void
@@ -1910,6 +2201,11 @@ final class OmdbApiTest extends TestCase
      * shape outside the two named families: an Error-less envelope, a
      * non-string Error, and request-state failures are key/request truth,
      * not URL truth — none may enter the replay cache.
+     *
+     * [phlix-omdb-005] The default-deny rewrite widens the same law to the
+     * positive side: shapes that prove nothing at all (no Response member)
+     * or sit outside the admitted vocabulary (junk/non-string Response,
+     * lowercase 'true') join the never-cached roster.
      */
     public function test_unknown_negative_envelope_shapes_are_never_cached(): void
     {
@@ -1917,6 +2213,14 @@ final class OmdbApiTest extends TestCase
             ['Response' => 'False'],
             ['Response' => 'False', 'Error' => null],
             ['Response' => 'False', 'Error' => "Request was missing the 'ID' argument."],
+            [],
+            ['Title' => 'Inception'],
+            ['Response' => 'true'],
+            ['Response' => 'Yes'],
+            ['Response' => 'Maybe'],
+            ['Response' => 1],
+            ['Response' => true],
+            ['Response' => 'False', 'Error' => 404],
         ];
 
         foreach ($envelopes as $envelope) {
