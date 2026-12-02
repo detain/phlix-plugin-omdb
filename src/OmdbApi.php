@@ -551,7 +551,7 @@ final class OmdbApi
             // not honor the key (same posture as the cURL seam's
             // FOLLOWLOCATION=false).
             'allow_redirects' => ['max' => 0],
-            'success' => function (Response $response) use (&$state): void {
+            'success' => function (Response $response) use (&$state, $url): void {
                 $status = $response->getStatusCode();
                 if ($status >= 300 && $status < 400) {
                     $state['error'] = new \RuntimeException('OMDb redirect refused (HTTP ' . $status . ')');
@@ -577,6 +577,17 @@ final class OmdbApi
                     $state['done'] = true;
 
                     return;
+                }
+                // [phlix-omdb-020] Anomalies-must-announce [PG-195]: an empty
+                // 2xx body used to fall through to a silent null (zero log,
+                // indistinguishable in the field from every other failure).
+                // Announce once, URL redacted at the sink like every other
+                // path; the caller-visible shape (null) is unchanged.
+                if ($contents === '') {
+                    $this->logger?->warning('OMDb returned an empty response body', [
+                        'url' => $this->redactSecrets($url),
+                        'status' => $status,
+                    ]);
                 }
                 if ($contents !== '') {
                     try {
@@ -972,7 +983,16 @@ final class OmdbApi
         }
 
         if ($result['body'] === '') {
-            // Same shape the async arm produces for an empty body: null.
+            // [phlix-omdb-020] The async arm's silent null had a twin here
+            // (the old comment even declared the silence intentional). Same
+            // one-shot redacted announcement on this transport; the result
+            // shape carries no status code ([S-omdb-02] {body, error}), so
+            // this arm logs the anomaly without one. Caller-visible shape
+            // (null) is unchanged.
+            $this->logger?->warning('OMDb returned an empty response body', [
+                'url' => $this->redactSecrets($url),
+            ]);
+
             return null;
         }
 

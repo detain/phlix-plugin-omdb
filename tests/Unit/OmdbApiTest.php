@@ -2328,4 +2328,63 @@ final class OmdbApiTest extends TestCase
         $this->assertSame('', $r['body']);
         $this->assertSame('OMDb response exceeds size cap', $r['error']);
     }
+
+    /**
+     * [phlix-omdb-020] The async arm's empty-body path used to resolve to a
+     * silent null — zero log output on a 2xx that carries no JSON at all,
+     * breaking the repo's own [PG-195] anomalies-must-announce law. It now
+     * logs exactly one warning per empty-body response, URL redacted like
+     * every other sink; the caller-visible shape (null) is unchanged.
+     */
+    public function test_empty_body_announces_one_redacted_warning_on_the_async_arm(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
+        $this->injectClient($api, OmdbFakeHttpClient::withBody(''));
+
+        $this->assertNull($api->getByImdbId('tt1375666'), 'the empty body must still resolve to null');
+
+        $this->assertCount(1, $logger->records, 'exactly one warning per empty-body response');
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame('warning', $level);
+        $this->assertSame('OMDb returned an empty response body', $message);
+        $this->assertSame(200, $context['status']);
+        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
+    }
+
+    /**
+     * [phlix-omdb-020] The blocking cURL arm (the [PG-194] Swoole reroute)
+     * had the identical silent null — its comment even declared the silence
+     * intentional. It now announces once per empty-body response through the
+     * same redacted sink. The cURL result shape carries no status code
+     * (S-omdb-02 finalized {body, error}), so this arm's record omits
+     * 'status' — pinned, so a future status-capturing refactor must revisit
+     * both arms deliberately.
+     */
+    public function test_empty_body_announces_one_redacted_warning_on_the_curl_arm(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => ['body' => '', 'error' => '']);
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'), 'the empty body must still resolve to null');
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertCount(1, $logger->records, 'exactly one warning per empty-body response');
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame('warning', $level);
+        $this->assertSame('OMDb returned an empty response body', $message);
+        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, (string) $context['url']);
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
+        $this->assertArrayNotHasKey('status', $context);
+    }
 }
