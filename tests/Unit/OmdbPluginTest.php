@@ -1372,12 +1372,6 @@ final class OmdbPluginTest extends TestCase
     }
 
     /**
-     * [M-OMDB-17 minor] OmdbPlugin lives in namespace
-     * Phlix\Plugins\Metadata\Omdb — `use` lines importing its own
-     * namespace's classes (OmdbApi, OmdbSettings) are redundant noise and
-     * must not return.
-     */
-    /**
      * Read a source file for the tripwire tests: an unreadable file must
      * fail loudly here, not degrade into an empty string that later
      * string assertions would misattribute to the tripwire itself.
@@ -1392,6 +1386,12 @@ final class OmdbPluginTest extends TestCase
         return $src;
     }
 
+    /**
+     * [M-OMDB-17 minor] OmdbPlugin lives in namespace
+     * Phlix\Plugins\Metadata\Omdb — `use` lines importing its own
+     * namespace's classes (OmdbApi, OmdbSettings) are redundant noise and
+     * must not return.
+     */
     public function test_omdb_plugin_carries_no_same_namespace_imports(): void
     {
         $src = self::readSource(__DIR__ . '/../../src/OmdbPlugin.php');
