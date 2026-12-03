@@ -259,11 +259,17 @@ final class OmdbApi
     /**
      * Blocking-cURL transport seam for the [PG-194] event-loop TLS fallback.
      * Returns the raw response body plus a transport error string (empty on
-     * success): `function(string $url): array{body: string, error: string}`.
-     * Defaults to the real cURL round trip; tests override it so the reroute
-     * law is assertable without ever touching the network.
+     * success), and — since [S-omdb-02] — the HTTP status code and any
+     * Retry-After hint the transport carried, so the status law is applicable
+     * on this arm at all ([phlix-omdb-003/004]):
+     * `function(string $url): array{body: string, error: string, status?: int,
+     * retry_after?: ?string}`.
+     * The optional keys keep pre-[S-omdb-02] seams working: the real
+     * performCurlRequest always carries both, while an absent status reads as
+     * 0 = unknown and skips transport-side classification. Tests override the
+     * seam so the reroute law is assertable without ever touching the network.
      *
-     * @var \Closure(string): array{body: string, error: string}
+     * @var \Closure(string): array{body: string, error: string, status?: int, retry_after?: ?string}
      */
     private \Closure $curlTransport;
 
@@ -678,13 +684,26 @@ final class OmdbApi
             // foreign host would leak the apikey). max=0 makes the vendored
             // client's guardMax() refuse the first hop through the error
             // arm; the 3xx guard below backstops any generation that does
-            // not honor the key (same posture as the cURL seam's
-            // FOLLOWLOCATION=false).
+            // not honor the key (the cURL arm carries the symmetric law
+            // since [S-omdb-02]: FOLLOWLOCATION=false plus its own 3xx
+            // status refusal).
             'allow_redirects' => ['max' => 0],
             'success' => function (Response $response) use (&$state, $url): void {
                 $status = $response->getStatusCode();
                 if ($status >= 300 && $status < 400) {
                     $state['error'] = new \RuntimeException('OMDb redirect refused (HTTP ' . $status . ')');
+                    $state['done'] = true;
+
+                    return;
+                }
+
+                // [phlix-omdb-003] Throttle-class statuses (403, >=429) arm
+                // the cooldown from the response code itself, before any
+                // body handling: OMDb rate limits answer in HTML, and that
+                // used to die in the decode sink as a near-silent null
+                // feeding a 0.25 s retry storm.
+                if (self::isThrottleStatus($status) === true) {
+                    $this->armThrottleCooldown($url, $status, $response->getHeaderLine('Retry-After'));
                     $state['done'] = true;
 
                     return;
@@ -1013,6 +1032,76 @@ final class OmdbApi
     }
 
     /**
+     * Transport-side throttle class: the statuses OMDb (or its edge cache)
+     * uses to say "back off" — 403 and everything from 429 up
+     * ([phlix-omdb-003/004]). Classified from the response code alone, so a
+     * non-JSON rate-limit wall is handled without ever decoding it.
+     */
+    private static function isThrottleStatus(int $status): bool
+    {
+        return $status === 403 || $status >= 429;
+    }
+
+    /**
+     * Arm the key cooldown from a throttle status, honouring Retry-After
+     * (delta-seconds or HTTP-date) within the daily bound; an absent,
+     * unparseable or past-dated hint falls back to the same next-UTC-midnight
+     * arm the JSON-marker breach uses. Logs the arming either way — the
+     * suppression is never silent ([phlix-omdb-003]).
+     */
+    private function armThrottleCooldown(string $url, int $status, ?string $retryAfter): void
+    {
+        $now = $this->utcNow();
+        $seconds = self::parseRetryAfterSeconds($retryAfter, $now);
+
+        if ($seconds === null) {
+            $until = intdiv($now + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS;
+        } else {
+            $until = $now + min($seconds, self::UTC_DAY_SECONDS);
+        }
+
+        $this->overLimitCooldownUntil = $until;
+
+        $context = [
+            'url' => $this->redactSecrets($url),
+            'status' => $status,
+            'cooldown_until_utc' => gmdate('Y-m-d H:i:s', $until),
+            'cooldown_seconds' => $until - $now,
+        ];
+        if ($seconds !== null) {
+            $context['retry_after_seconds'] = min($seconds, self::UTC_DAY_SECONDS);
+        }
+
+        $this->logger?->warning('OMDb throttled the API key (HTTP ' . $status . '); '
+            . 'cooldown armed without an over-limit envelope', $context);
+    }
+
+    /**
+     * Retry-After header value -> whole seconds, or null when the hint is
+     * absent, unparseable, or a past-dated HTTP-date (a negative delta arms
+     * the daily fallback instead of pretending a skewed server means "now").
+     */
+    private static function parseRetryAfterSeconds(?string $header, int $now): ?int
+    {
+        if ($header === null || $header === '') {
+            return null;
+        }
+
+        if (ctype_digit($header) === true) {
+            return (int) $header;
+        }
+
+        $timestamp = strtotime($header);
+        if ($timestamp === false) {
+            return null;
+        }
+
+        $delta = $timestamp - $now;
+
+        return $delta >= 0 ? $delta : null;
+    }
+
+    /**
      * Wall-clock seconds since the epoch, UTC-epoch based (time()).
      *
      * The cooldown boundary is a calendar instant (UTC midnight), so it must
@@ -1194,15 +1283,19 @@ final class OmdbApi
     }
 
     /**
-     * Blocking cURL GET, decoded through the same envelope law as the async
-     * arm — the [PG-194] fallback transport. Failures reach the identical
-     * redacted 'OMDb HTTP error' sink.
+     * Blocking cURL GET, decoded through the same status law and envelope law
+     * as the async arm — the [PG-194] fallback transport. [S-omdb-02] made
+     * that docblock claim true rather than aspirational ([phlix-omdb-004]):
+     * 3xx is refused here exactly as it is on the async arm, throttle-class
+     * statuses arm the cooldown from the code alone ([phlix-omdb-003]), and
+     * the remaining statuses flow into the identical admission rules. Other
+     * failures reach the identical redacted 'OMDb HTTP error' sink.
      *
      * @return array<string, mixed>|null Decoded envelope or null on failure
      */
     private function httpGetJsonCurl(string $url): ?array
     {
-        /** @var array{body: string, error: string} $result */
+        /** @var array{body: string, error: string, status?: int, retry_after?: ?string} $result */
         $result = ($this->curlTransport)($url);
 
         if ($result['error'] !== '') {
@@ -1211,6 +1304,33 @@ final class OmdbApi
                 'url' => $this->redactSecrets($url),
                 'error' => $this->redactSecrets($result['error']),
             ]);
+
+            return null;
+        }
+
+        // [S-omdb-02] The transport carries its own status now; a legacy
+        // seam without the key reads as 0 = unknown and skips the two
+        // status-class rejections below (they cannot fire without a code).
+        $status = $result['status'] ?? 0;
+        $retryAfter = $result['retry_after'] ?? null;
+
+        if ($status >= 300 && $status < 400) {
+            // [phlix-omdb-004] The async arm's redirect kill-out applies on
+            // this transport too: a 3xx body — even a perfectly valid JSON
+            // envelope — is refused, never admitted, and never cached.
+            $this->logger?->warning('OMDb HTTP error', [
+                'url' => $this->redactSecrets($url),
+                'error' => 'OMDb redirect refused (HTTP ' . $status . ')',
+            ]);
+
+            return null;
+        }
+
+        if (self::isThrottleStatus($status) === true) {
+            // [phlix-omdb-003] Classified before size/empty/decode handling:
+            // a rate-limit HTML wall arms the cooldown and announces; it is
+            // NOT a JSON failure and must not be treated (or logged) as one.
+            $this->armThrottleCooldown($url, $status, $retryAfter);
 
             return null;
         }
@@ -1227,13 +1347,18 @@ final class OmdbApi
         if ($result['body'] === '') {
             // [phlix-omdb-020] The async arm's silent null had a twin here
             // (the old comment even declared the silence intentional). Same
-            // one-shot redacted announcement on this transport; the result
-            // shape carries no status code ([S-omdb-02] {body, error}), so
-            // this arm logs the anomaly without one. Caller-visible shape
-            // (null) is unchanged.
-            $this->logger?->warning('OMDb returned an empty response body', [
-                'url' => $this->redactSecrets($url),
-            ]);
+            // one-shot redacted announcement on this transport; [S-omdb-02]
+            // finalized the result shape to {body, error, status?,
+            // retry_after?}, so a transport that reports a code logs it
+            // exactly like the async arm does, while a legacy status-less
+            // seam announces without one. Caller-visible shape (null) is
+            // unchanged.
+            $context = ['url' => $this->redactSecrets($url)];
+            if ($status > 0) {
+                $context['status'] = $status;
+            }
+
+            $this->logger?->warning('OMDb returned an empty response body', $context);
 
             return null;
         }
@@ -1273,13 +1398,18 @@ final class OmdbApi
      * context does ([PG-193]) — the opt-out arm stays explicit, never a
      * library default.
      *
-     * @return array{body: string, error: string}
+     * [S-omdb-02] The result carries the transport's own status code and any
+     * Retry-After hint ([phlix-omdb-003/004]) so the caller can classify
+     * without parsing (or trusting) the body; both are captured before the
+     * handle closes, and every return path keeps the full shape.
+     *
+     * @return array{body: string, error: string, status: int, retry_after: ?string}
      */
     private function performCurlRequest(string $url): array
     {
         $handle = curl_init($url);
         if ($handle === false) {
-            return ['body' => '', 'error' => 'cURL init failed'];
+            return ['body' => '', 'error' => 'cURL init failed', 'status' => 0, 'retry_after' => null];
         }
 
         // [OMB-12] Bound the download without buffering past the cap: the
@@ -1287,6 +1417,10 @@ final class OmdbApi
         // (header check), and the write callback aborts mid-stream.
         $buffer = '';
         $cap = self::MAX_RESPONSE_BYTES;
+        // [phlix-omdb-003] The rate-limit hint is a transport header, so it
+        // is captured header-side, case-insensitively, last value winning;
+        // the raw string is kept and parsed (bounded) by the classifier.
+        $retryAfter = null;
         curl_setopt_array($handle, [
             CURLOPT_NOPROGRESS => false,
             CURLOPT_XFERINFOFUNCTION => static function ($h, int $dlTotal, int $dlNow) use ($cap): int {
@@ -1300,6 +1434,13 @@ final class OmdbApi
 
                 return strlen($chunk);
             },
+            CURLOPT_HEADERFUNCTION => static function ($h, string $header) use (&$retryAfter): int {
+                if (preg_match('/^retry-after:[ \t]*(.*?)[ \t\r\n]*$/i', $header, $matches) === 1) {
+                    $retryAfter = $matches[1];
+                }
+
+                return strlen($header);
+            },
             CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC,
             CURLOPT_CONNECTTIMEOUT => self::HTTP_TIMEOUT_SEC,
             CURLOPT_FOLLOWLOCATION => false,
@@ -1312,6 +1453,9 @@ final class OmdbApi
         $raw = curl_exec($handle);
         $errno = curl_errno($handle);
         $error = curl_error($handle);
+        // [phlix-omdb-004] Read the code before close: a completed transfer
+        // carries it even when the body handling later refuses the answer.
+        $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
         curl_close($handle);
 
         if ($errno !== 0 || $raw === false) {
@@ -1320,10 +1464,12 @@ final class OmdbApi
                 'error' => $errno === CURLE_WRITE_ERROR || $errno === CURLE_ABORTED_BY_CALLBACK
                     ? 'OMDb response exceeds size cap'
                     : ($error !== '' ? $error : 'cURL transport error (errno ' . $errno . ')'),
+                'status' => $status,
+                'retry_after' => $retryAfter,
             ];
         }
 
-        return ['body' => $buffer, 'error' => ''];
+        return ['body' => $buffer, 'error' => '', 'status' => $status, 'retry_after' => $retryAfter];
     }
 
     /**

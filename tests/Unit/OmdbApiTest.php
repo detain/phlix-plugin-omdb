@@ -2738,7 +2738,7 @@ final class OmdbApiTest extends TestCase
      * [OMDB-S4] Drive the REAL performCurlRequest (XFERINFO + WRITE callbacks)
      * against a one-shot local TLS server instead of the curlTransport seam.
      *
-     * @return array{body: string, error: string}
+     * @return array{body: string, error: string, status: int, retry_after: ?string}
      */
     private function realCurlRoundTrip(string $mode): array
     {
@@ -2769,7 +2769,7 @@ final class OmdbApiTest extends TestCase
             $m = new \ReflectionMethod(OmdbApi::class, 'performCurlRequest');
             $m->setAccessible(true);
 
-            /** @var array{body: string, error: string} $r */
+            /** @var array{body: string, error: string, status: int, retry_after: ?string} $r */
             $r = $m->invoke($api, 'https://127.0.0.1:' . $port . '/?i=tt1');
 
             return $r;
@@ -2787,6 +2787,10 @@ final class OmdbApiTest extends TestCase
         $r = $this->realCurlRoundTrip('ok');
         $this->assertSame('', $r['error']);
         $this->assertSame('{"Response":"True","Title":"Inception"}', $r['body']);
+        // [S-omdb-02] The transport reports the status now; a plain 200 with
+        // no Retry-After header reads as 200 / null.
+        $this->assertSame(200, $r['status']);
+        $this->assertNull($r['retry_after']);
     }
 
     public function test_real_curl_transport_aborts_on_declared_oversize_via_xferinfo(): void
@@ -2831,11 +2835,12 @@ final class OmdbApiTest extends TestCase
     /**
      * [phlix-omdb-020] The blocking cURL arm (the [PG-194] Swoole reroute)
      * had the identical silent null — its comment even declared the silence
-     * intentional. It now announces once per empty-body response through the
-     * same redacted sink. The cURL result shape carries no status code
-     * (S-omdb-02 finalized {body, error}), so this arm's record omits
-     * 'status' — pinned, so a future status-capturing refactor must revisit
-     * both arms deliberately.
+     * intentional. It announces once per empty-body response through the
+     * same redacted sink. [S-omdb-02] finalized the result shape to
+     * {body, error, status?, retry_after?}: a transport that reports a code
+     * logs it exactly like the async arm (symmetry), while a legacy
+     * status-less seam still announces — without a 'status' key. Both
+     * directions pinned on purpose.
      */
     public function test_empty_body_announces_one_redacted_warning_on_the_curl_arm(): void
     {
@@ -2844,7 +2849,7 @@ final class OmdbApiTest extends TestCase
 
         $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
         $seam->setAccessible(true);
-        $seam->setValue($api, static fn(string $url): array => ['body' => '', 'error' => '']);
+        $seam->setValue($api, static fn(string $url): array => ['body' => '', 'error' => '', 'status' => 204]);
 
         $original = \Workerman\Worker::$eventLoopClass;
         \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
@@ -2860,7 +2865,24 @@ final class OmdbApiTest extends TestCase
         $this->assertSame('OMDb returned an empty response body', $message);
         $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, self::contextString($context, 'url'));
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
-        $this->assertArrayNotHasKey('status', $context);
+        $this->assertSame(204, $context['status'], 'a status-carrying seam logs the code, async-arm style');
+
+        // Backward-compat direction: a legacy seam closure without the key
+        // keeps announcing, with no status fabricated into the context.
+        $legacyLogger = new OmdbCapturingLogger();
+        $legacyApi = new OmdbApi(self::CANARY_KEY, true, 0, $legacyLogger);
+        $seam->setValue($legacyApi, static fn(string $url): array => ['body' => '', 'error' => '']);
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($legacyApi->getByImdbId('tt1375666'));
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertCount(1, $legacyLogger->records);
+        $legacyContext = $legacyLogger->records[0][2];
+        $this->assertSame('OMDb returned an empty response body', $legacyLogger->records[0][1]);
+        $this->assertArrayNotHasKey('status', $legacyContext, 'no status may be invented for a status-less seam');
     }
 
     // ---------------------------------------------------------------
@@ -3127,5 +3149,333 @@ final class OmdbApiTest extends TestCase
         $data = $entry['data'] ?? null;
         $this->assertIsArray($data);
         $this->assertSame('Inception', $data['Title']);
+    }
+
+    // ---------------------------------------------------------------
+    // [phlix-omdb-003/004] Transport-side status classification, both
+    // arms (S-omdb-02): the cURL arm refuses 3xx, both arms arm the key
+    // cooldown from >=429/403 codes alone (Retry-After honoured within the
+    // daily bound), and neutral statuses keep flowing the envelope laws.
+    // ---------------------------------------------------------------
+
+    /**
+     * [phlix-omdb-004] The async arm's redirect kill-out must apply on the
+     * blocking cURL arm too: a 302 carrying a perfectly valid JSON envelope
+     * is refused, announced through the redacted HTTP-error sink, cached
+     * nothing, and re-dispatched on the next call (no poisoned slot).
+     */
+    public function test_curl_arm_refuses_a_302_with_a_valid_json_body_and_caches_nothing(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+        $this->neutralizeRateLimitSleep($api);
+
+        $calls = 0;
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static function (string $url) use (&$calls): array {
+            $calls++;
+
+            return ['body' => '{"Response":"True","Title":"Inception"}', 'error' => '', 'status' => 302];
+        });
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'), 'a refused redirect resolves to null');
+            $this->assertNull($api->getByImdbId('tt1375666'), 'the refusal must not be cached as anything');
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertSame(2, $calls, 'nothing may be cached for a refused 3xx — the second call redispatches');
+        $cache = (new \ReflectionProperty(OmdbApi::class, 'cache'))->getValue($api);
+        $this->assertIsArray($cache);
+        $this->assertCount(0, $cache);
+
+        $this->assertCount(2, $logger->records);
+        foreach ($logger->records as $record) {
+            [$level, $message, $context] = $record;
+            $this->assertSame('warning', $level);
+            $this->assertSame('OMDb HTTP error', $message);
+            $this->assertStringContainsString('OMDb redirect refused (HTTP 302)', self::contextString($context, 'error'));
+            $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, self::contextString($context, 'url'));
+            $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
+        }
+    }
+
+    /**
+     * [phlix-omdb-003] A rate-limit HTML wall (no JSON marker anywhere) used
+     * to land as a silent decode failure; the cURL arm now classifies 429 by
+     * code alone: cooldown armed on the daily fallback, exactly one warning,
+     * null to the caller.
+     */
+    public function test_curl_arm_arms_the_cooldown_from_a_429_html_body_without_any_marker(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => ['body' => '<html>rate limited</html>', 'error' => '', 'status' => 429]);
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'));
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'a transport-side 429 arms the cooldown with no JSON marker');
+
+        $this->assertCount(1, $logger->records, 'exactly one announcement, not a silent null and not a JsonException sink');
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame('warning', $level);
+        $this->assertStringContainsString('OMDb throttled the API key (HTTP 429)', $message);
+        $this->assertSame(429, $context['status']);
+        $this->assertArrayNotHasKey('retry_after_seconds', $context, 'no header means the daily fallback arm');
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+        $this->assertGreaterThan(time(), $until);
+        $this->assertSame(0, $until % 86400, 'the fallback arm expires at the next UTC midnight exactly');
+    }
+
+    /**
+     * [phlix-omdb-003] Retry-After delta-seconds are honoured within the
+     * daily bound: a 30s hint arms now+~30s, not the whole day. (503 — also
+     * >=429 territory — rides the same classification.)
+     */
+    public function test_curl_arm_honors_a_retry_after_delta_seconds_hint(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => [
+            'body' => '',
+            'error' => '',
+            'status' => 503,
+            'retry_after' => '30',
+        ]);
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'));
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+        // Bounded, not midnight-aligned: the delta arm is [28,32]s out.
+        $this->assertGreaterThanOrEqual(time() + 28, $until);
+        $this->assertLessThanOrEqual(time() + 32, $until);
+
+        $this->assertCount(1, $logger->records);
+        $this->assertSame(30, $logger->records[0][2]['retry_after_seconds']);
+    }
+
+    /**
+     * [phlix-omdb-003] A silly Retry-After can never strand the key past one
+     * full UTC day: 999999999 clamps to the daily bound.
+     */
+    public function test_curl_arm_clamps_an_absurd_retry_after_to_the_daily_bound(): void
+    {
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, null);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => [
+            'body' => '',
+            'error' => '',
+            'status' => 429,
+            'retry_after' => '999999999',
+        ]);
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'));
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+        $this->assertGreaterThanOrEqual(time() + 86398, $until);
+        $this->assertLessThanOrEqual(time() + 86401, $until);
+    }
+
+    /**
+     * [phlix-omdb-003] HTTP-date Retry-After values parse too: the delta to
+     * the stamped future instant arms, within the usual one-tick slack.
+     */
+    public function test_curl_arm_parses_an_http_date_retry_after(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+        $deadline = time() + 45;
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => [
+            'body' => '',
+            'error' => '',
+            'status' => 429,
+            'retry_after' => gmdate('D, d M Y H:i:s', $deadline) . ' GMT',
+        ]);
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'));
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+        $this->assertGreaterThanOrEqual($deadline - 2, $until);
+        $this->assertLessThanOrEqual($deadline + 2, $until);
+        $this->assertCount(1, $logger->records);
+        $recorded = $logger->records[0][2]['retry_after_seconds'];
+        $this->assertIsInt($recorded);
+        $this->assertGreaterThanOrEqual(43, $recorded);
+        $this->assertLessThanOrEqual(47, $recorded);
+    }
+
+    /**
+     * [phlix-omdb-003] The async arm joins the classification: a 429 whose
+     * body is an HTML wall arms the cooldown from the code (Retry-After
+     * honoured), announces once, and the cooldown gate suppresses the very
+     * next call before any wire dispatch.
+     */
+    public function test_async_arm_arms_the_cooldown_from_a_429_status_alone(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+        $client = OmdbFakeHttpClient::withBody('<html>daily quota, slow down</html>', 429, '45');
+        $this->injectClient($api, $client);
+        $this->neutralizeRateLimitSleep($api);
+
+        $this->assertNull($this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'status alone arms the async arm too');
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+        $this->assertGreaterThanOrEqual(time() + 43, $until);
+        $this->assertLessThanOrEqual(time() + 47, $until);
+
+        // Second call: suppressed by the cooldown gate — nothing reaches the client.
+        $this->assertNull($this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertCount(1, $client->wireUrls, 'the cooldown suppresses the retry storm at the gate');
+
+        $this->assertCount(2, $logger->records);
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame('warning', $level);
+        $this->assertStringContainsString('OMDb throttled the API key (HTTP 429)', $message);
+        $this->assertSame(429, $context['status']);
+        $this->assertSame(45, $context['retry_after_seconds']);
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
+        $this->assertSame('info', $logger->records[1][0]);
+        $this->assertStringContainsString('suppressed', $logger->records[1][1]);
+    }
+
+    /**
+     * [phlix-omdb-003] 403 joins the throttle class (key-state refusals in
+     * OMDb's shape): async arm, no header, daily-midnight fallback, single
+     * redacted warning.
+     */
+    public function test_async_arm_arms_the_daily_fallback_from_a_403_status(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+        $this->injectClient($api, OmdbFakeHttpClient::withBody('<html>Forbidden</html>', 403));
+
+        $this->assertNull($this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertTrue($api->isOverLimitCoolingDown());
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+        $this->assertGreaterThan(time(), $until);
+        $this->assertSame(0, $until % 86400);
+
+        $this->assertCount(1, $logger->records);
+        $this->assertStringContainsString('OMDb throttled the API key (HTTP 403)', $logger->records[0][1]);
+        $this->assertSame(403, $logger->records[0][2]['status']);
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($logger->records));
+    }
+
+    /**
+     * No over-blocking: a 404 carrying a per-title not-found envelope keeps
+     * flowing the pre-existing admission law on this transport — null to
+     * the caller (shielded from False envelopes exactly like the async arm),
+     * silently cached as the negative it is, no cooldown, no announcement,
+     * and the replay is served from cache. 4xx in the throttle class
+     * (403/>=429) arms; plain not-founds must not.
+     */
+    public function test_curl_arm_still_admits_a_404_not_found_envelope(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+        $this->neutralizeRateLimitSleep($api);
+
+        $calls = 0;
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static function (string $url) use (&$calls): array {
+            $calls++;
+
+            return [
+                'body' => '{"Response":"False","Error":"Title not found."}',
+                'error' => '',
+                'status' => 404,
+            ];
+        });
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt0000000'));
+            $this->assertNull($api->getByImdbId('tt0000000'));
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertFalse($api->isOverLimitCoolingDown(), 'a not-found must never arm the cooldown');
+        $this->assertSame(1, $calls, 'the per-title negative still caches — the replay is served from cache');
+        $this->assertCount(0, $logger->records, 'and still stays silent');
+    }
+
+    /**
+     * The real transport (not the seam) reports code + Retry-After: an HTTPS
+     * 429 with a lower-case retry-after header surfaces through
+     * performCurlRequest's own CURLINFO/HEADERFUNCTION capture.
+     */
+    public function test_real_curl_transport_captures_status_and_retry_after(): void
+    {
+        $r = $this->realCurlRoundTrip('throttle-429');
+        $this->assertSame('', $r['error']);
+        $this->assertSame(429, $r['status']);
+        $this->assertSame('30', $r['retry_after']);
+        $this->assertStringContainsString('Too Many Requests', $r['body']);
+    }
+
+    /**
+     * And a real 302: FOLLOWLOCATION stays off, so the transport reports the
+     * redirect code AND body verbatim — the classifier is the refusing
+     * layer, never the fetcher (pinned in the seam tests above).
+     */
+    public function test_real_curl_transport_captures_a_redirect_status_without_following(): void
+    {
+        $r = $this->realCurlRoundTrip('redirect-302');
+        $this->assertSame('', $r['error']);
+        $this->assertSame(302, $r['status']);
+        $this->assertStringContainsString('"Title":"Inception"', $r['body']);
     }
 }

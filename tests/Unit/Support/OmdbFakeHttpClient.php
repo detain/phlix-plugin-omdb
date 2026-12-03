@@ -24,8 +24,12 @@ use Workerman\Http\Client;
  * message.
  *
  * `withBody()` models the SUCCESS arm instead: the response callback fires
- * inline with a real Workerman\Http\Response carrying the canned body,
- * exercising the decode-and-admit path no seam previously covered.
+ * inline with a real Workerman\Http\Response carrying the canned body and
+ * the given status (default 200; an optional Retry-After header rides
+ * along), exercising the decode-and-admit path no seam previously covered.
+ * The status expression is the transport-side classification pin
+ * ([phlix-omdb-003/004], [S-omdb-02]); default 200 keeps every pre-existing
+ * pin byte-valid.
  */
 final class OmdbFakeHttpClient extends Client
 {
@@ -35,6 +39,10 @@ final class OmdbFakeHttpClient extends Client
     public ?string $lastUrl = null;
 
     private ?string $successBody = null;
+
+    private int $successStatus = 200;
+
+    private ?string $successRetryAfter = null;
 
     /**
      * The options array the API passed to the last request().
@@ -68,12 +76,16 @@ final class OmdbFakeHttpClient extends Client
     }
 
     /**
-     * Success-arm fake: every request completes inline with this body.
+     * Success-arm fake: every request completes inline with this body,
+     * delivered under $status (optionally carrying a Retry-After header).
+     * Defaults to 200 so pre-existing success pins stay byte-valid.
      */
-    public static function withBody(string $body): self
+    public static function withBody(string $body, int $status = 200, ?string $retryAfter = null): self
     {
         $fake = new self();
         $fake->successBody = $body;
+        $fake->successStatus = $status;
+        $fake->successRetryAfter = $retryAfter;
 
         return $fake;
     }
@@ -148,7 +160,10 @@ final class OmdbFakeHttpClient extends Client
         if ($this->successBody !== null) {
             $success = $options['success'] ?? null;
             if (is_callable($success)) {
-                $success(new \Workerman\Http\Response(200, [], $this->successBody));
+                $headers = $this->successRetryAfter !== null
+                    ? ['Retry-After' => $this->successRetryAfter]
+                    : [];
+                $success(new \Workerman\Http\Response($this->successStatus, $headers, $this->successBody));
             }
 
             return;

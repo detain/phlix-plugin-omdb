@@ -5,7 +5,8 @@
  *
  * Usage: php OmdbTlsFixtureServer.php <pem> <mode>
  * Prints the listening port on its first stdout line, serves exactly one
- * request, then exits. Modes: ok | declared-oversize | chunked-oversize.
+ * request, then exits. Modes: ok | declared-oversize | chunked-oversize |
+ * redirect-302 | throttle-429.
  */
 
 declare(strict_types=1);
@@ -37,6 +38,15 @@ $over = 5 * 1024 * 1024; // above the 4 MiB cap
 if ($mode === 'ok') {
     $body = '{"Response":"True","Title":"Inception"}';
     @fwrite($conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\nConnection: close\r\n\r\n" . $body);
+} elseif ($mode === 'redirect-302') {
+    // 302 carrying a fully valid JSON body: the transport captures code and
+    // bytes; the classifier (not the fetcher) is what refuses the redirect.
+    $body = '{"Response":"True","Title":"Inception"}';
+    @fwrite($conn, "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:1/elsewhere\r\nContent-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\nConnection: close\r\n\r\n" . $body);
+} elseif ($mode === 'throttle-429') {
+    // Lower-case header name pins the case-insensitive Retry-After capture.
+    $body = '<html><body>Too Many Requests</body></html>';
+    @fwrite($conn, "HTTP/1.1 429 Too Many Requests\r\nretry-after: 30\r\nContent-Type: text/html\r\nContent-Length: " . strlen($body) . "\r\nConnection: close\r\n\r\n" . $body);
 } elseif ($mode === 'declared-oversize') {
     @fwrite($conn, "HTTP/1.1 200 OK\r\nContent-Length: $over\r\nConnection: close\r\n\r\n" . str_repeat('a', 1024));
     usleep(500000);
