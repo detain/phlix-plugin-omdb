@@ -24,15 +24,27 @@ use Workerman\Worker;
  * cooldown, caching, SSL verification toggling, and async/non-blocking
  * patterns.
  *
- * ## Daily-limit posture (free tier: 1,000 requests/day)
+ * ## Quota / cooldown posture (free tier: 1,000 requests/day)
  *
- * OMDb signals quota exhaustion with a `{"Response":"False","Error":"API key
- * is over its daily limit."}` envelope (as HTTP 200 or 403 — the vendored
- * transport surfaces both identically). {@see httpGetJson()} classifies that
- * envelope apart from a plain "title not found", logs a distinguishable
- * warning, and cools the key down until the next UTC midnight (the reset
- * boundary): further cache-miss lookups short-circuit without touching the
- * network, so one dead key cannot turn into a retry-storm against a wall.
+ * OMDb signals trouble in two shapes: a `{"Response":"False","Error":...}`
+ * envelope (delivered as HTTP 200 or 403 — the vendored transport surfaces
+ * both identically) and throttle-class statuses (403, >=429) whose body may
+ * be a plain HTML rate-limit wall. {@see httpGetJson()} classifies both
+ * apart from a plain "title not found" and splits the negative vocabulary
+ * into cooldown families, each armed with its own duration
+ * [phlix-omdb-007, phlix-omdb-009]: a DAILY breach ("over its daily limit")
+ * cools the key until the next UTC midnight — the reset boundary; a BURST
+ * breach (per-minute "rate limit" wording) arms a short bounded window
+ * instead of stranding a key that is only minutes from being usable again;
+ * an AUTH rejection ("invalid api key") arms a short suppression window and
+ * logs a distinguishable redacted warning — it used to flow as a silent
+ * null, the one cooldown-shaped failure with zero log output. Unknown
+ * markers keep flowing to the callers unchanged. Every arming path — the
+ * three envelope families and the transport-side throttle status — funnels
+ * through the single helper {@see armCooldown()}, so the store and the
+ * announcement shape can never drift between paths [S-omdb-02 convergence].
+ * Further cache-miss lookups short-circuit while any window is active, so
+ * one dead key cannot turn into a retry-storm against a wall.
  * The cooldown is process-local by design — the plugin owns no cross-worker
  * store (persisting across restarts is a known follow-up). The intended
  * belt is the host-side `SourceRateLimiter` in phlix-server (which paces
@@ -129,13 +141,62 @@ final class OmdbApi
     private const MIN_LITERAL_REDACT_KEY_LENGTH = 3;
 
     /**
-     * Lower-cased substrings of the envelope Error field that mean "this key
-     * has spent its daily request allowance" (OMDb has shipped both the
-     * "daily limit" and the "rate limit" wording).
+     * [phlix-omdb-007] Lower-cased substrings of the envelope Error field
+     * that mean "this key has spent its DAILY request allowance" — the
+     * family that cools down until the next UTC midnight. Checked before the
+     * burst family so the compound wording "daily rate limit" (a day reset)
+     * is never stolen by the bare 'rate limit' substring.
      *
      * @var list<string>
      */
-    private const OVER_LIMIT_ERROR_MARKERS = ['daily limit', 'rate limit'];
+    private const DAILY_LIMIT_ERROR_MARKERS = ['daily limit', 'daily rate limit'];
+
+    /**
+     * [phlix-omdb-007] Lower-cased substrings of the envelope Error field
+     * that mean "this key hit a per-minute BURST ceiling" — the wording OMDb
+     * has shipped as bare "rate limit" / "per minute" text. It used to share
+     * one marker list with the daily family and cool down until midnight for
+     * a breach that resets in minutes; now it arms {@see BURST_COOLDOWN_SEC}.
+     *
+     * @var list<string>
+     */
+    private const BURST_LIMIT_ERROR_MARKERS = ['rate limit', 'per minute'];
+
+    /**
+     * [phlix-omdb-009] Lower-cased substrings of the envelope Error field
+     * that mean "this key itself is rejected" — an auth-state failure. It
+     * used to flow as a permanently silent null (no warning, no cooldown,
+     * indistinguishable in the log stream from every other failure); now it
+     * arms {@see AUTH_COOLDOWN_SEC} and announces once through the redacted
+     * warning sink. Key ROTATION stays the immediate escape hatch: the
+     * cooldown carries only under the same key ({@see primeCarriedState()}).
+     *
+     * @var list<string>
+     */
+    private const AUTH_ERROR_MARKERS = ['invalid api key', 'invalid apikey'];
+
+    /** Cooldown-family tags — the envelope classifier's answer vocabulary. */
+    private const LIMIT_FAMILY_DAILY = 'daily';
+    private const LIMIT_FAMILY_BURST = 'burst';
+    private const LIMIT_FAMILY_AUTH = 'auth';
+
+    /**
+     * [phlix-omdb-007] Duration of the per-minute burst cooldown in seconds.
+     * The upstream ceiling rolls over on the minute; five minutes covers the
+     * window generously while staying a fraction of the 15-minute bound the
+     * behaviour is pinned under (never the whole UTC day).
+     */
+    private const BURST_COOLDOWN_SEC = 300;
+
+    /**
+     * [phlix-omdb-009] Duration of the invalid-key suppression window in
+     * seconds. A rejected key needs an operator fix, not a retry — but a
+     * day-long silence for a key-state failure is the wrong shape, and the
+     * fix usually lands well before the day rolls over. The window stops
+     * the retry storm; the [M-OMDB-11 r2] repaired-key law survives it via
+     * the key-rotation carry exemption and the expiry path.
+     */
+    private const AUTH_COOLDOWN_SEC = 300;
 
     /**
      * Lower-cased substrings of the envelope Error field that mean "this
@@ -601,9 +662,10 @@ final class OmdbApi
     /**
      * Perform a GET request and decode the JSON body.
      *
-     * Applies the daily-limit cooldown gate, rate limiting, in-memory cache,
-     * and optional SSL verification. Over-limit envelopes are surfaced as a
-     * distinguishable warning + null (never a stale cached not-found); other
+     * Applies the cooldown gate, rate limiting, in-memory cache, and optional
+     * SSL verification. Cooldown-family envelopes (daily, burst, auth) are
+     * surfaced as a distinguishable warning + null (never a stale cached
+     * not-found); other
      * negative envelopes flow through to the callers unchanged, and only the
      * per-title not-found family is cached ([M-OMDB-11 r2]: key-state and
      * request-state failures bypass the replay cache — see
@@ -640,10 +702,11 @@ final class OmdbApi
             unset($this->cache[$cacheKey]);
         }
 
-        // Cache hits above cost zero quota; misses during a cooldown must not
-        // burn the dead key again until its UTC-day reset.
+        // Cache hits above cost zero quota; misses during ANY cooldown window
+        // (daily, burst, auth, or transport throttle) must not burn the key
+        // again before its window expires.
         if ($this->overLimitCooldownUntil > time()) {
-            $this->logger?->info('OMDb request suppressed: API key over its daily limit (cooldown active)', [
+            $this->logger?->info('OMDb request suppressed (key cooldown active)', [
                 'url' => $this->redactSecrets($url),
             ]);
 
@@ -814,12 +877,14 @@ final class OmdbApi
      * Admit a decoded response to the caller (and the cache) — or reject it.
      *
      * The single choke point both transports (test seam and Workerman client)
-     * funnel through: an over-limit envelope is never cached (a day-stale
+     * funnel through: a cooldown-family envelope is never cached (a day-stale
      * "not found" lie is the failure mode this prevents) and never returned
-     * verbatim; it arms the cooldown and presents as null, matching the
-     * client's existing silent-null failure taxonomy while the warning log
-     * keeps it distinguishable from a real not-found. What may reach the
-     * cache at all is the envelope-eligibility law in
+     * verbatim; it arms its family's cooldown and presents as null, matching
+     * the client's existing silent-null failure taxonomy while the warning
+     * log keeps it distinguishable from a real not-found. Unknown markers and
+     * the per-title not-found family flow through exactly as before — the
+     * split only redirects the three named families [phlix-omdb-007/009].
+     * What may reach the cache at all is the envelope-eligibility law in
      * {@see isCacheableEnvelope()}, bounded by the entry-count and
      * entry-size ceilings documented at their constants ([phlix-omdb-006]).
      *
@@ -843,8 +908,9 @@ final class OmdbApi
         // body supplied can neither leak outward nor steer eviction inward.
         unset($response['_cached_at']);
 
-        if (self::isOverLimitEnvelope($response)) {
-            $this->armOverLimitCooldown($url);
+        $family = self::classifyLimitFamily($response);
+        if ($family !== null) {
+            $this->armEnvelopeCooldown($family, $url);
 
             return null;
         }
@@ -988,47 +1054,123 @@ final class OmdbApi
     }
 
     /**
-     * Whether a decoded envelope is OMDb's "key spent its daily quota" signal
-     * rather than a plain not-found.
+     * [phlix-omdb-007/009] Envelope-side split of the old single-marker
+     * cooldown law: classify a `Response:'False'` envelope into the cooldown
+     * family its Error text names (daily / burst / auth), or null when it
+     * proves no throttle — unknown markers then flow to the callers exactly
+     * as they did before this step (unchanged-behavior law).
+     *
+     * The daily family is checked BEFORE the burst family so the compound
+     * wording "daily rate limit" — a day reset — is never stolen by the bare
+     * 'rate limit' substring; auth is disjoint from both and ordered between
+     * them for readability only.
      *
      * @param array<string, mixed> $data Decoded JSON envelope
      */
-    private static function isOverLimitEnvelope(array $data): bool
+    private static function classifyLimitFamily(array $data): ?string
     {
         if (($data['Response'] ?? '') !== 'False') {
-            return false;
+            return null;
         }
 
         $error = $data['Error'] ?? null;
 
         if (is_string($error) === false) {
-            return false;
+            return null;
         }
 
         $needle = strtolower($error);
 
-        foreach (self::OVER_LIMIT_ERROR_MARKERS as $marker) {
+        foreach (self::DAILY_LIMIT_ERROR_MARKERS as $marker) {
             if (str_contains($needle, $marker) === true) {
-                return true;
+                return self::LIMIT_FAMILY_DAILY;
             }
         }
 
-        return false;
+        foreach (self::AUTH_ERROR_MARKERS as $marker) {
+            if (str_contains($needle, $marker) === true) {
+                return self::LIMIT_FAMILY_AUTH;
+            }
+        }
+
+        foreach (self::BURST_LIMIT_ERROR_MARKERS as $marker) {
+            if (str_contains($needle, $marker) === true) {
+                return self::LIMIT_FAMILY_BURST;
+            }
+        }
+
+        return null;
     }
 
     /**
-     * Arm the key cooldown until the next UTC midnight and log the breach.
+     * Arm the family's cooldown and emit its distinguishable announcement —
+     * every envelope-side breach lands here from {@see admitResponse()}, and
+     * every arming lands at the single store/announcement helper below
+     * [S-omdb-02 convergence].
      */
-    private function armOverLimitCooldown(string $url): void
+    private function armEnvelopeCooldown(string $family, string $url): void
     {
-        $resetsAt = intdiv($this->utcNow() + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS;
-        $this->overLimitCooldownUntil = $resetsAt;
+        $now = $this->utcNow();
 
-        $this->logger?->warning('OMDb API key is over its daily limit; cooldown armed until the UTC day rolls over', [
+        if ($family === self::LIMIT_FAMILY_DAILY) {
+            $this->armCooldown(
+                self::nextUtcMidnight($now),
+                'OMDb API key is over its daily limit; cooldown armed until the UTC day rolls over',
+                $url,
+            );
+
+            return;
+        }
+
+        if ($family === self::LIMIT_FAMILY_AUTH) {
+            $this->armCooldown(
+                $now + self::AUTH_COOLDOWN_SEC,
+                'OMDb rejected the API key (invalid key); short suppression window armed — fix or rotate the key',
+                $url,
+            );
+
+            return;
+        }
+
+        $this->armCooldown(
+            $now + self::BURST_COOLDOWN_SEC,
+            'OMDb API key hit its per-minute rate limit; short bounded cooldown armed, not the day reset',
+            $url,
+        );
+    }
+
+    /**
+     * [S-omdb-02 law] THE single cooldown-arming helper: every path that
+     * suppresses dispatch — the three envelope families here and the
+     * transport-side throttle status via {@see armThrottleCooldown()} —
+     * stores through exactly this assignment and announces through exactly
+     * this sink, so the state lives on one property and no arming path is
+     * ever silent (redacted URL, UTC instant, and duration always ride the
+     * warning).
+     *
+     * @param string $message      Family-specific distinguishable warning
+     * @param string $url          Request URL, redacted at the sink
+     * @param array<string, mixed> $context Additional (secret-free) context
+     */
+    private function armCooldown(int $until, string $message, string $url, array $context = []): void
+    {
+        $this->overLimitCooldownUntil = $until;
+
+        $this->logger?->warning($message, $context + [
             'url' => $this->redactSecrets($url),
-            'cooldown_until_utc' => gmdate('Y-m-d H:i:s', $resetsAt),
-            'cooldown_seconds' => $resetsAt - $this->utcNow(),
+            'cooldown_until_utc' => gmdate('Y-m-d H:i:s', $until),
+            'cooldown_seconds' => $until - $this->utcNow(),
         ]);
+    }
+
+    /**
+     * Next UTC-midnight epoch instant after $now — the day-reset boundary
+     * shared by the daily envelope family and the no-hint throttle fallback
+     * (one computation, both arming paths [S-omdb-02 convergence]).
+     */
+    private static function nextUtcMidnight(int $now): int
+    {
+        return intdiv($now + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS;
     }
 
     /**
@@ -1046,8 +1188,10 @@ final class OmdbApi
      * Arm the key cooldown from a throttle status, honouring Retry-After
      * (delta-seconds or HTTP-date) within the daily bound; an absent,
      * unparseable or past-dated hint falls back to the same next-UTC-midnight
-     * arm the JSON-marker breach uses. Logs the arming either way — the
-     * suppression is never silent ([phlix-omdb-003]).
+     * arm the daily-envelope breach uses. The arming itself funnels through
+     * the single helper [S-omdb-02 convergence]; the status path keeps only
+     * its own arithmetic (the hint) and context (code + hint seconds). Logs
+     * either way — the suppression is never silent ([phlix-omdb-003]).
      */
     private function armThrottleCooldown(string $url, int $status, ?string $retryAfter): void
     {
@@ -1055,25 +1199,23 @@ final class OmdbApi
         $seconds = self::parseRetryAfterSeconds($retryAfter, $now);
 
         if ($seconds === null) {
-            $until = intdiv($now + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS;
+            $until = self::nextUtcMidnight($now);
         } else {
             $until = $now + min($seconds, self::UTC_DAY_SECONDS);
         }
 
-        $this->overLimitCooldownUntil = $until;
-
-        $context = [
-            'url' => $this->redactSecrets($url),
-            'status' => $status,
-            'cooldown_until_utc' => gmdate('Y-m-d H:i:s', $until),
-            'cooldown_seconds' => $until - $now,
-        ];
+        $context = ['status' => $status];
         if ($seconds !== null) {
             $context['retry_after_seconds'] = min($seconds, self::UTC_DAY_SECONDS);
         }
 
-        $this->logger?->warning('OMDb throttled the API key (HTTP ' . $status . '); '
-            . 'cooldown armed without an over-limit envelope', $context);
+        $this->armCooldown(
+            $until,
+            'OMDb throttled the API key (HTTP ' . $status . '); '
+                . 'cooldown armed without an over-limit envelope',
+            $url,
+            $context,
+        );
     }
 
     /**
@@ -1114,7 +1256,9 @@ final class OmdbApi
     }
 
     /**
-     * Whether the daily-limit cooldown is currently suppressing dispatch.
+     * Whether a key cooldown (daily, burst, auth, or transport throttle —
+     * all armed through {@see armCooldown()}) is currently suppressing
+     * dispatch.
      */
     public function isOverLimitCoolingDown(): bool
     {
@@ -1483,8 +1627,8 @@ final class OmdbApi
      * call rate, while OMDb's daily allowance is one shared budget across
      * every client of the key. A cross-worker shared budget is a host-side
      * concern (deferred); what this pacing does buy is protection against a
-     * single instance bursting itself, and the daily-limit cooldown
-     * ({@see armOverLimitCooldown()}) is the reactive backstop that catches
+     * single instance bursting itself, and the key cooldown
+     * ({@see armEnvelopeCooldown()}) is the reactive backstop that catches
      * the overshoot this cannot prevent.
      */
     private function enforceRateLimit(): void

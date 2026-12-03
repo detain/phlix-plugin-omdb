@@ -2169,9 +2169,17 @@ final class OmdbApiTest extends TestCase
 
     /**
      * [M-OMDB-11 r2] The harm made visible end to end: plant a bad key,
-     * fetch, then fetch again after the key works — the second lookup must
-     * reach upstream fresh, not replay the cached error for the rest of
-     * the TTL. Red on the old law (call 2 hit the day-TTL bad-key entry).
+     * fetch, then fetch again after the key works — the recovery lookup
+     * must reach upstream fresh, not replay the cached error for the rest
+     * of the TTL. Red on the old law (call 2 hit the day-TTL bad-key entry).
+     *
+     * [phlix-omdb-009] The invalid-key envelope now also arms a SHORT
+     * suppression window, so the exercise reads the full new lifecycle: the
+     * window is armed (bounded, never the day), it suppresses the immediate
+     * retry, and once it expires the repaired key reaches upstream — the
+     * error envelope itself is still never cached. Key ROTATION remains the
+     * instant escape hatch (primeCarriedState drops the window across a
+     * rotation), which is why the window may never be day-length.
      */
     public function test_repaired_key_is_not_shadowed_by_a_cached_error_envelope(): void
     {
@@ -2189,11 +2197,27 @@ final class OmdbApiTest extends TestCase
         $rejected = $api->getByImdbId('tt1375666');
         $this->assertNull($rejected);
 
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+        $this->assertSame([], $cache->getValue($api), 'the error envelope must never enter the replay cache');
+
+        $until = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
+        $until->setAccessible(true);
+        $armed = $until->getValue($api);
+        $this->assertIsInt($armed);
+        $this->assertGreaterThan(time(), $armed, 'the auth family arms its short suppression window');
+        $this->assertLessThanOrEqual(time() + 900, $armed, 'the window is bounded, never the day reset');
+
+        $this->assertNull($api->getByImdbId('tt1375666'));
+        $this->assertSame(1, $calls, 'the armed window suppresses the immediate retry');
+
+        $until->setValue($api, time() - 1);
+
         $recovered = $api->getByImdbId('tt1375666');
 
         $this->assertNotNull($recovered, 'A repaired key must not be shadowed by a cached error envelope');
         $this->assertSame('Inception', $recovered['Title']);
-        $this->assertSame(2, $calls);
+        $this->assertSame(2, $calls, 'after the window expires the recovery lookup reaches upstream fresh');
     }
 
     /**
@@ -2335,6 +2359,136 @@ final class OmdbApiTest extends TestCase
 
         $this->assertNotNull($result);
         $this->assertSame(2, $calls);
+    }
+
+    /**
+     * [phlix-omdb-007] The per-minute burst family: the bare "rate limit"
+     * wording used to share one marker list with the daily family and cool
+     * the key down until UTC midnight — stranding a key that resets in
+     * minutes. It now arms a SHORT bounded cooldown (never the day): pinned
+     * at most 15 minutes out, at the family's own ~BURST_COOLDOWN_SEC arm,
+     * with one distinguishable warning on the way.
+     */
+    public function test_burst_marker_arms_short_cooldown_not_midnight(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi('key', true, 0, $logger, static fn (string $url): array => [
+            'Response' => 'False',
+            'Error' => 'API rate limit exceeded.',
+        ]);
+
+        $this->assertNull($api->getByImdbId('tt1375666'));
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'the burst family still arms the cooldown gate');
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+        $this->assertGreaterThan(time(), $until);
+        $this->assertLessThanOrEqual(time() + 900, $until, 'a burst arm must never reach the day reset');
+
+        $this->assertCount(1, $logger->records);
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame('warning', $level);
+        $this->assertStringContainsString('per-minute rate limit', $message, 'burst wording is distinguishable from the daily breach');
+        $this->assertStringNotContainsString('over its daily limit', $message);
+        $seconds = $context['cooldown_seconds'] ?? null;
+        $this->assertIsInt($seconds);
+        $this->assertGreaterThanOrEqual(295, $seconds);
+        $this->assertLessThanOrEqual(900, $seconds);
+    }
+
+    /**
+     * [phlix-omdb-007] Family-ordering conviction: the compound "daily rate
+     * limit" wording names the DAY reset, so the daily family must claim it
+     * before the burst family's bare 'rate limit' substring can steal it —
+     * midnight-aligned arm, daily warning message.
+     */
+    public function test_daily_rate_limit_wording_stays_in_the_daily_family(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi('key', true, 0, $logger, static fn (string $url): array => [
+            'Response' => 'False',
+            'Error' => 'You have hit your daily rate limit.',
+        ]);
+
+        $this->assertNull($api->getByImdbId('tt1375666'));
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+        $this->assertGreaterThan(time(), $until);
+        $this->assertSame(0, $until % 86400, 'the daily family cools until the UTC day rolls over');
+
+        $this->assertCount(1, $logger->records);
+        $this->assertStringContainsString('over its daily limit', $logger->records[0][1]);
+    }
+
+    /**
+     * [phlix-omdb-009] The invalid-key envelope used to be the permanently
+     * silent null: no warning, no cooldown, indistinguishable in the log
+     * stream. It now yields EXACTLY ONE warning record (level=warning via
+     * the capturing logger) naming the auth family, and arms a short
+     * suppression window — bounded well inside the day, so the operator fix
+     * (or the key rotation, which drops the window outright) is never
+     * shadowed for hours.
+     */
+    public function test_invalid_key_envelope_logs_one_warning_and_arms_short_window(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger, static fn (string $url): array => [
+            'Response' => 'False',
+            'Error' => 'Invalid API key.',
+        ]);
+
+        $this->assertNull($api->getByImdbId('tt1375666'));
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'the auth family arms its suppression window');
+
+        $this->assertCount(1, $logger->records, 'exactly one announcement for the invalid-key envelope');
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame('warning', $level);
+        $this->assertStringContainsString('rejected the API key', $message, 'auth wording is distinguishable from the throttle families');
+        $this->assertStringNotContainsString('over its daily limit', $message);
+        $seconds = $context['cooldown_seconds'] ?? null;
+        $this->assertIsInt($seconds);
+        $this->assertGreaterThanOrEqual(295, $seconds);
+        $this->assertLessThanOrEqual(900, $seconds, 'the suppression window is short, never the day');
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context), 'C1 custody law applies to the new sink too');
+    }
+
+    /**
+     * [phlix-omdb-007] The split must not widen the arming surface: an Error
+     * outside all three families keeps the pre-step behavior verbatim —
+     * flows to the caller (null through the False gate), arms nothing, and
+     * stays silent.
+     */
+    public function test_unknown_marker_flows_unchanged_and_arms_no_cooldown(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi('key', true, 0, $logger, static fn (string $url): array => [
+            'Response' => 'False',
+            'Error' => "Request was missing the 'ID' argument.",
+        ]);
+
+        $this->assertNull($api->getByImdbId('tt1375666'));
+        $this->assertFalse($api->isOverLimitCoolingDown(), 'an unknown marker must never arm a cooldown');
+        $this->assertSame([], $logger->records, 'an unknown marker keeps the old silent flow');
+    }
+
+    /**
+     * [S-omdb-02 law] Convergence tripwire: every cooldown arming (the three
+     * envelope families and the transport throttle status) stores through
+     * the single helper — the property may be assigned in exactly two places
+     * in src: armCooldown() and the state-carry merge in
+     * primeCarriedState(). A second arming store re-splitting the paths
+     * reddens this before the families can drift apart again.
+     */
+    public function test_cooldown_store_is_written_by_a_single_arming_helper(): void
+    {
+        $src = self::readSource(__DIR__ . '/../../src/OmdbApi.php');
+
+        $this->assertSame(
+            2,
+            substr_count($src, 'this->overLimitCooldownUntil ='),
+            'armCooldown() and the carry merge are the only writers of the cooldown store'
+        );
     }
 
     /**
@@ -3129,7 +3283,10 @@ final class OmdbApiTest extends TestCase
     /**
      * [phlix-omdb-028] Only validated successes are memoized. A rejected
      * lookup (Response False to null) must never shield the next call — the
-     * repaired-key path [M-OMDB-11] reaches upstream on its very next read.
+     * repaired-key path [M-OMDB-11] reaches upstream once the [phlix-omdb-009]
+     * auth window has expired (the window's expiry path, not the memo, is
+     * what gates the refetch now; the window is armed exactly because the
+     * rejection itself remains memo-free).
      */
     public function test_dedup_never_memoizes_a_rejected_lookup(): void
     {
@@ -3147,6 +3304,15 @@ final class OmdbApiTest extends TestCase
 
         $rejected = $api->getByImdbId('tt1375666');
         $this->assertNull($rejected);
+
+        $dedupAfterRejection = (new \ReflectionProperty(OmdbApi::class, 'dedup'))->getValue($api);
+        $this->assertIsArray($dedupAfterRejection);
+        $this->assertCount(0, $dedupAfterRejection, 'a rejection must never occupy a memo slot');
+
+        $until = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
+        $until->setAccessible(true);
+        $this->assertGreaterThan(time(), $until->getValue($api), 'the auth family armed its short window');
+        $until->setValue($api, time() - 1);
 
         $second = $api->getByImdbId('tt1375666');
         $this->assertIsArray($second);
