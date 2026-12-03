@@ -77,10 +77,23 @@ final class OmdbApi
     private const HTTP_TIMEOUT_SEC = 10;
 
     /**
-     * [OMB-12] Hard cap on a response body, both transports. A real OMDb
-     * envelope is a few KB (a full-plot title ~2 KB); 4 MiB is generous
-     * headroom while still bounding what a hostile/misbehaving upstream or
-     * proxy can make the worker buffer and json_decode.
+     * [OMB-12] Cap on a response body — enforced at DIFFERENT strength by
+     * the two transports [phlix-omdb-010]. On the cURL arm it is HARD: the
+     * progress and write callbacks abort the transfer mid-stream the moment
+     * the cap is crossed, so the process never buffers more than the cap
+     * plus one chunk. On the async arm it is ADVISORY: the vendored
+     * http-client accumulates the whole body into its receive buffer before
+     * the success callback ever runs (its constructor surface offers no
+     * size option), so the declared-Content-Length check and the
+     * body-length backstop reject an oversize payload only AFTER the memory
+     * is already held — and a lying-low or absent header evades the pre-read
+     * check entirely. That is tolerable against a certificate-verified
+     * upstream and unacceptable against an attacker-controlled stream, so
+     * verify-off dispatches refuse the async arm outright and ride the
+     * hard-capped cURL transport ({@see self::requiresBlockingCurl()}). A
+     * real OMDb envelope is a few KB (a full-plot title ~2 KB); 4 MiB is
+     * generous headroom while still bounding what a hostile/misbehaving
+     * upstream or proxy can make the worker buffer and json_decode.
      */
     private const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
@@ -646,7 +659,10 @@ final class OmdbApi
         // on every non-Fiber loop the sleep never yields to it at all — so
         // an https cache miss would burn the full timeout and die. Reroute
         // to the bounded blocking cURL transport instead of letting it
-        // false-timeout.
+        // false-timeout. [phlix-omdb-010] The same gate also reroutes every
+        // verify-off dispatch: an unverified stream is attacker-writable,
+        // and only the cURL arm's cap is hard, so such bytes never reach the
+        // async buffer.
         if ($this->requiresBlockingCurl($url) === true) {
             $response = $this->httpGetJsonCurl($url);
 
@@ -1135,8 +1151,10 @@ final class OmdbApi
      * pumps at all. On any of those, an https cache miss used to select the
      * async arm, burn HTTP_TIMEOUT_SEC plus the +1 s backstop inside a spin
      * no callback could ever interrupt, and die null. So the async arm is
-     * now admitted on exactly one loop class and every other https dispatch
-     * reroutes to the bounded blocking cURL transport. Detection stays a
+     * now admitted on exactly one loop class — and only with certificate
+     * verification on, per the [phlix-omdb-010] arm below; every other
+     * https dispatch reroutes to the bounded blocking cURL transport.
+     * Detection stays a
      * plain string check of $eventLoopClass — the class is never loaded and
      * ext-swoole is never required here [M-OMDB-13]. Blocking the worker is
      * the registered, measured posture: a bounded ≤HTTP_TIMEOUT_SEC stall
@@ -1144,11 +1162,30 @@ final class OmdbApi
      * plugin's own cooldown; the host-side ~90s SourceRateLimiter spacing
      * is belt code not present in any released server tag — see the class
      * header [phlix-omdb-008]) beats a request that can never complete.
+     *
+     * [phlix-omdb-010] The second arm is the SSL posture, not the loop:
+     * when {@see tlsContext()} is in the verify-off opt-out, any
+     * intercepting hop controls the bytes this client receives, and the
+     * async arm's size cap ({@see MAX_RESPONSE_BYTES}) is only advisory —
+     * it fires after the vendored client has already buffered the whole
+     * body. A hostile stream could therefore inflate worker memory without
+     * bound before the post-buffer rejection lands. The cURL arm enforces
+     * the same cap mid-stream, so verify-off https dispatches reroute to it
+     * on EVERY loop class, Fiber included: an attacker-controlled stream
+     * never meets the async buffer.
      */
     private function requiresBlockingCurl(string $url): bool
     {
         if (stripos($url, 'https://') !== 0) {
             return false;
+        }
+
+        // [phlix-omdb-010] Verify-off refusal arm: with certificate
+        // verification disabled the upstream bytes are attacker-writable,
+        // and only the cURL transport caps them as a hard bound — take it
+        // regardless of the loop class.
+        if ($this->useSslVerification === false) {
+            return true;
         }
 
         // A leading backslash (`\Workerman\Events\Fiber`) names the same

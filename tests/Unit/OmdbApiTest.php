@@ -2596,6 +2596,42 @@ final class OmdbApiTest extends TestCase
     }
 
     /**
+     * [phlix-omdb-010] The SSL posture is a transport gate, not just a TLS
+     * context toggle: with verification OFF the response stream is
+     * attacker-writable, and the async arm's size cap is only advisory — it
+     * fires after the vendored client has already buffered the whole body.
+     * A MITM could inflate worker memory without bound before the rejection
+     * lands. Only the cURL arm caps mid-stream, so a verify-off dispatch
+     * must take cURL on EVERY loop class — even the Fiber loop that is
+     * otherwise admitted to the async arm by [phlix-omdb-001].
+     */
+    public function test_verify_off_dispatch_reroutes_to_curl_even_under_the_fiber_loop(): void
+    {
+        $api = new OmdbApi('key', false, 0);
+        $body = json_encode(['Response' => 'True', 'Title' => 'Inception']);
+        $this->assertIsString($body);
+        $client = OmdbFakeHttpClient::withBody($body);
+        $this->injectClient($api, $client);
+
+        $curlUrl = null;
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static function (string $url) use (&$curlUrl, $body): array {
+            $curlUrl = $url;
+
+            return ['body' => $body, 'error' => ''];
+        });
+
+        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+
+        $this->assertIsArray($result);
+        $this->assertSame('Inception', $result['Title']);
+        $this->assertNotNull($curlUrl, 'a verify-off stream must take the hard-capped cURL arm');
+        $this->assertStringContainsString('i=tt1375666', (string) $curlUrl);
+        $this->assertNull($client->lastUrl, 'attacker-writable bytes must never reach the async buffer');
+    }
+
+    /**
      * [PG-194] Source pin for the curl arm: the fallback is BOUNDED and
      * HTTPS-only, and its TLS posture follows the same operator toggle as the
      * async context ([PG-193]) instead of silently re-opening the hole. A
