@@ -32,7 +32,13 @@ use Psr\Log\NullLogger;
  * - IMDb ID resolution via title + year search
  * - Ratings emitted enum-safe: IMDb -> `imdb`, Rotten Tomatoes -> `rt`
  *   (Metascore has no valid ENUM member and is dropped)
- * - Non-blocking async HTTP via Workerman/http-client (HTTPS only)
+ * - HTTP posture as registered: HTTPS only, and the BLOCKING cURL transport
+ *   is the production arm — the async Workerman/http-client completes only
+ *   under the Fiber/Revolt event loop, so every lookup on the host's Swoole
+ *   loop (and on any other loop) rides the bounded blocking call. That
+ *   stall is a ratified deviation, registered as Exception 10 ("OMDb plugin
+ *   https lookups routed to blocking cURL") in the host's blocking-IO
+ *   registry: phlix-server docs/dev/BLOCKING_IO_EXCEPTIONS.md
  * - Configurable rate limiting, response caching, and daily-limit cooldown
  * - TLS verification toggle (advanced escape hatch — see use_ssl_verification
  *   below: off means the query-string API key is capturable in transit)

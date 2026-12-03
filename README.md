@@ -14,8 +14,17 @@ owns writing ratings and Phlix's rating aggregation.
 
 - **IMDb ID resolution** — search by title (with an optional release-year hint) to resolve the canonical IMDb ID. OMDb paginates its search results and this plugin reads page 1 only, so the returned list is a first-page shortlist (~10-20 entries), not the complete match set — a common title can have many more matches upstream
 - **Multi-source ratings** — captures IMDb and Rotten Tomatoes scores
-- **Async HTTP** — HTTPS-only Workerman client, with a bounded blocking-cURL
-  fallback for event loops (Swoole) where async TLS reads cannot complete
+- **Blocking-cURL posture on the production host (registered exception)** —
+  HTTPS-only throughout. The async Workerman/http-client arm only completes
+  on the Fiber/Revolt event loop; the Phlix host runs the Swoole adapter,
+  where async TLS reads stall after the handshake, so every cache-miss
+  lookup there takes a bounded blocking `curl_exec` instead. That is the
+  ratified posture, not a fallback edge: the host registers it as
+  **Exception 10 — "OMDb plugin https lookups routed to blocking cURL"** in
+  `docs/dev/BLOCKING_IO_EXCEPTIONS.md` of [phlix-server](https://github.com/detain/phlix-server)
+  (registered 2026-11-12, OMB-6). The stall is bounded by the 10 s request
+  timeout on a quota-paced enrichment call — a request that can never
+  complete is the alternative being avoided
 - **Rate limiting** — fixed minimum spacing between calls (0.25s), plus an automatic pause until the next UTC midnight once OMDb reports that your API key has used up its daily request allowance; the interval is not a setting. Note the pacing is **per-instance and best-effort**: each client instance paces only its own dispatches, so N worker processes — and any script using the same key out-of-band — share one daily budget without coordination. Treat the 0.25s spacing as burst protection within a single instance, not quota enforcement across the key. A cross-instance host pacer (`SourceRateLimiter`, ~90s spacing for omdb) exists only in **unreleased** phlix-server code — no released server tag carries it, so until your host runs a belt-carrying release, this plugin's own cooldown is the only daily-budget guard
 - **Response caching** — configurable in-memory cache TTL to reduce API calls (`0` disables the cache; capped at 30 days)
 - **TLS verification toggle** — advanced escape hatch that disables certificate checking. OMDb authenticates with your key in the URL **query string**, so unverified TLS lets an intercepting hop harvest the API key. Keep it on; use off only when debugging behind a proxy you control
