@@ -2635,8 +2635,13 @@ final class OmdbApiTest extends TestCase
      * [PG-194] Source pin for the curl arm: the fallback is BOUNDED and
      * HTTPS-only, and its TLS posture follows the same operator toggle as the
      * async context ([PG-193]) instead of silently re-opening the hole. A
-     * library-default timeout/unbounded redirect/always-on verify here would
-     * all be silent regressions the behavioral tests cannot see.
+     * library-default timeout/unbounded redirect would be a silent regression
+     * the behavioral tests cannot see. [phlix-omdb-032] The VERIFY posture is
+     * no longer in that class: the toggle's reach into the option array is now
+     * pinned behaviorally in both directions by
+     * test_real_curl_transport_with_verification_on_refuses_the_self_signed_fixture
+     * (hardcoded-off reddens the verifier-ON leg, hardcoded-on reddens the
+     * verifier-OFF legs); this pin remains as defense in depth.
      */
     public function test_curl_fallback_pins_https_only_bounded_verification_honoring_options(): void
     {
@@ -2738,9 +2743,16 @@ final class OmdbApiTest extends TestCase
      * [OMDB-S4] Drive the REAL performCurlRequest (XFERINFO + WRITE callbacks)
      * against a one-shot local TLS server instead of the curlTransport seam.
      *
+     * [phlix-omdb-032] The TLS posture is a parameter, not a constant: the
+     * legacy legs keep driving the verifier-OFF object (the fixture's cert is
+     * self-signed, so only that posture completes the handshake), while the
+     * verifier-ON leg below asserts exactly the opposite outcome.
+     *
+     * @param bool $useSslVerification TLS posture the constructed object carries
+     *
      * @return array{body: string, error: string, status: int, retry_after: ?string}
      */
-    private function realCurlRoundTrip(string $mode): array
+    private function realCurlRoundTrip(string $mode, bool $useSslVerification = false): array
     {
         $key = openssl_pkey_new(['private_key_bits' => 2048]);
         $this->assertNotFalse($key);
@@ -2765,7 +2777,7 @@ final class OmdbApiTest extends TestCase
             $port = (int) trim((string) fgets($pipes[1]));
             $this->assertGreaterThan(0, $port, 'fixture server must report its port');
 
-            $api = new OmdbApi('key', false, 0);
+            $api = new OmdbApi('key', $useSslVerification, 0);
             $m = new \ReflectionMethod(OmdbApi::class, 'performCurlRequest');
             $m->setAccessible(true);
 
@@ -3477,5 +3489,40 @@ final class OmdbApiTest extends TestCase
         $this->assertSame('', $r['error']);
         $this->assertSame(302, $r['status']);
         $this->assertStringContainsString('"Title":"Inception"', $r['body']);
+    }
+
+    /**
+     * [phlix-omdb-032] TLS-verify=ON behavioral leg: the verifier-ON object
+     * driven through the REAL cURL arm must be REFUSED at the handshake by
+     * the self-signed fixture. The toggle's reach into performCurlRequest's
+     * option array is what this pins — the source-string regex pins above
+     * (CURLOPT_SSL_VERIFYPEER/VERIFYHOST substr_count) stay, but they are no
+     * longer the sole evidence: a wiring regression that hardcodes the
+     * verification options off (or otherwise drops the toggle from the
+     * cURL arm) lets this handshake complete and reddens this test while
+     * every verifier-OFF leg stays green.
+     *
+     * Each round trip spawns its own fixture + fresh self-signed cert, so
+     * the off-posture control below proves the rejection is the VERIFIER's
+     * doing — a dead fixture could not satisfy both halves.
+     */
+    public function test_real_curl_transport_with_verification_on_refuses_the_self_signed_fixture(): void
+    {
+        $rejected = $this->realCurlRoundTrip('ok', true);
+
+        $this->assertSame('', $rejected['body'], 'a refused handshake must never deliver body bytes');
+        $this->assertNotSame('', $rejected['error'], 'the verifier-ON posture must surface the handshake refusal');
+        $this->assertMatchesRegularExpression(
+            '/certificate/i',
+            $rejected['error'],
+            'the refusal must be the TLS verification verdict (self-signed certificate), not a transport accident'
+        );
+        $this->assertSame(0, $rejected['status'], 'no HTTP status exists for a handshake that never completed');
+        $this->assertNull($rejected['retry_after']);
+
+        $accepted = $this->realCurlRoundTrip('ok', false);
+        $this->assertSame('', $accepted['error'], 'control: the same fixture answers the verifier-OFF object');
+        $this->assertSame(200, $accepted['status']);
+        $this->assertSame('{"Response":"True","Title":"Inception"}', $accepted['body']);
     }
 }
