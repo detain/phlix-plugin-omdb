@@ -11,7 +11,20 @@
 
 declare(strict_types=1);
 
-[, $pem, $mode] = $argv;
+/*
+ * [CI cure 2026-12-05] PHPStan level 9 on the CI matrix's PHP 8.5 venue models the
+ * magic global $argv as "might not be defined" (it exists only when register_argc_argv
+ * is on in the running SAPI); the bare destructure was the only red in phpstan-tests.neon
+ * on every run since the strict tests gate landed (00e8a8c). $_SERVER['argv'] is the
+ * same data through an explicit, typed seam - narrowed with is_array and guarded, so
+ * the gate stays zero-ignore.
+ */
+$cliArgv = $_SERVER['argv'] ?? [];
+if (!is_array($cliArgv) || count($cliArgv) < 3) {
+    fwrite(STDERR, "usage: php OmdbTlsFixtureServer.php <pem> <mode>\n");
+    exit(1);
+}
+[, $pem, $mode] = $cliArgv;
 $ctx = stream_context_create(['ssl' => [
     'local_cert' => $pem,
     'allow_self_signed' => true,
