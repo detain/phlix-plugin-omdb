@@ -5,7 +5,9 @@ Keep a Changelog; versions follow SemVer.
 
 ## [Unreleased]
 
-Nothing has landed since the 0.4.0 preparation cut (`6f47223`, 2026-12-03).
+Nothing has landed since the 0.4.0 cut (`6f47223`) that is not recorded in
+the section below — the post-cut legs S-omdb-02/04/06/13 and the `f768a1b`
+venue cure are all folded into [0.4.0].
 
 ## [0.4.0] — prepared 2026-12-03, not yet tagged
 
