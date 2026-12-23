@@ -31,7 +31,6 @@ use Psr\Container\ContainerInterface;
  */
 interface LifecycleInterface
 {
-
     /**
      * @param ContainerInterface $container Host PSR-11 container
      * @return void

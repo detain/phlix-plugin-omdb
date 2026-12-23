@@ -2,6 +2,15 @@ parameters:
     level: 9
     paths:
         - src
+        # [S-omdb-022 / omdb-053] dev-stubs/ rode no static-analysis path: a
+        # syntax slip or type drift in the stubs was caught only if the
+        # signature-parity test's targeted reflection happened to notice.
+        # Analysing the dir here puts stub rot on the analyzer level, in the
+        # same zero-ignore posture as src. The stubs' @internal headers keep
+        # them out of the production autoload; phpstan resolves the canonical
+        # phlix-shared interfaces for src, so the stub declarations are read
+        # as standalone files and this stays clean.
+        - dev-stubs
     treatPhpDocTypesAsCertain: false
     # Zero ignoreErrors [M-OMDB-13]: the workerman v4-generation Timer::sleep
     # call is now behind a method_exists() guard phpstan can verify, replacing

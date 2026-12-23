@@ -41,11 +41,15 @@ jobs:
           api-token: ${{ secrets.CODACY_API_TOKEN }}
           coverage-reports: ./coverage.xml
 
+      # [S-omdb-022] analyses the repo-level phpstan.neon (paths: src +
+      # dev-stubs) so CI and `composer phpstan` cannot drift apart — the
+      # old inline `analyse src --level=9` skipped the stubs entirely.
       - name: Run PHPStan
-        run: vendor/bin/phpstan analyse src --level=9
+        run: vendor/bin/phpstan analyse -c phpstan.neon
 
+      # dev-stubs/ is held to the same PSR12 bar as src/ [S-omdb-022].
       - name: Run PHPCS
-        run: vendor/bin/phpcs src --standard=PSR12
+        run: vendor/bin/phpcs src dev-stubs --standard=PSR12
 
       - name: Run PHPStan (tests)
         run: vendor/bin/phpstan analyse -c phpstan-tests.neon
