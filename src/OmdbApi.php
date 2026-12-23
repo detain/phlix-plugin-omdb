@@ -250,7 +250,10 @@ final class OmdbApi
      * RETAINS: an eligible envelope larger than the ceiling (a stitched or
      * hostile upstream payload) is refused admission — returned to the caller,
      * never stored. Admission refusal keeps memory bounded without altering
-     * any caller-visible shape.
+     * any caller-visible shape. [phlix-omdb-007] The [phlix-omdb-028] dedupe
+     * ledger holds the same law per memo slot. [phlix-omdb-041] Where the
+     * transport knows the raw body length, admission pre-rejects on it before
+     * serialize(); the serialized-size check stays the borderline arbiter.
      */
     private const MAX_CACHE_ENTRY_BYTES = 64 * 1024;
 
@@ -275,7 +278,10 @@ final class OmdbApi
     /**
      * [phlix-omdb-028] Ceiling on dedupe slots; the same sight-driven prune
      * idiom as the replay cache, sized small because a call sequence only
-     * ever touches a handful of ids.
+     * ever touches a handful of ids. [phlix-omdb-007] Each slot also holds
+     * the replay cache's per-entry byte cap (the law in rememberDedup()), so
+     * worst-case memo residency is 32 x 64 KiB = 2 MiB — not 32 x the 4 MiB
+     * transport body cap.
      */
     private const MAX_DEDUP_ENTRIES = 32;
 
@@ -754,12 +760,13 @@ final class OmdbApi
         // and only the cURL arm's cap is hard, so such bytes never reach the
         // async buffer.
         if ($this->requiresBlockingCurl($url) === true) {
-            $response = $this->httpGetJsonCurl($url);
+            $curlRawLength = null;
+            $response = $this->httpGetJsonCurl($url, $curlRawLength);
 
-            return $this->admitResponse($response, $url, $cacheKey);
+            return $this->admitResponse($response, $url, $cacheKey, $curlRawLength);
         }
 
-        $state = ['response' => null, 'error' => null, 'done' => false];
+        $state = ['response' => null, 'error' => null, 'done' => false, 'raw_length' => null];
         $client = $this->getHttpClient();
 
         $client->request($url, [
@@ -811,6 +818,11 @@ final class OmdbApi
 
                     return;
                 }
+
+                // [phlix-omdb-041] The raw byte length rides to admission
+                // alongside the decoded envelope: the size check there
+                // pre-rejects on it before paying serialize().
+                $state['raw_length'] = strlen($contents);
                 // [phlix-omdb-020] Anomalies-must-announce [PG-195]: an empty
                 // 2xx body used to fall through to a silent null (zero log,
                 // indistinguishable in the field from every other failure).
@@ -890,8 +902,10 @@ final class OmdbApi
 
         /** @var array<string, mixed>|null $response */
         $response = $state['response'];
+        /** @var int|null $rawLength */
+        $rawLength = $state['raw_length'];
 
-        return $this->admitResponse($response, $url, $cacheKey);
+        return $this->admitResponse($response, $url, $cacheKey, $rawLength);
     }
 
     /**
@@ -912,9 +926,12 @@ final class OmdbApi
      * @param array<string, mixed>|null $response Decoded JSON body or null
      * @param string $url Request URL, for the log surface
      * @param string $cacheKey Cache slot for this URL
+     * @param int|null $rawLength Raw body bytes where the transport has them
+     *                            ([phlix-omdb-041]); null when a seam hands
+     *                            over a pre-decoded array
      * @return array<string, mixed>|null The response, or null when rejected
      */
-    private function admitResponse(?array $response, string $url, string $cacheKey): ?array
+    private function admitResponse(?array $response, string $url, string $cacheKey, ?int $rawLength = null): ?array
     {
         if ($response === null) {
             return null;
@@ -957,8 +974,16 @@ final class OmdbApi
 
             // [phlix-omdb-006] Byte-size ceiling: refusal of admission, never
             // refusal of the response — oversized envelopes flow to the
-            // caller and simply do not occupy the cache.
-            if (strlen(serialize($stamped)) <= self::MAX_CACHE_ENTRY_BYTES) {
+            // caller and simply do not occupy the cache. [phlix-omdb-041] The
+            // raw body length (carried in from the transport) pre-rejects a
+            // body already past the ceiling before serialize() pays the
+            // O(body) tax just to confirm the refusal; the serialized-size
+            // check stays the borderline arbiter (and is the only check on
+            // the seam, where no raw bytes exist, $rawLength === null).
+            if (
+                ($rawLength === null || $rawLength <= self::MAX_CACHE_ENTRY_BYTES)
+                && strlen(serialize($stamped)) <= self::MAX_CACHE_ENTRY_BYTES
+            ) {
                 // Re-insert at the recency end even when the slot somehow
                 // still exists (a write is a use, same touch law as a hit).
                 unset($this->cache[$cacheKey]);
@@ -1481,9 +1506,12 @@ final class OmdbApi
      * the remaining statuses flow into the identical admission rules. Other
      * failures reach the identical redacted 'OMDb HTTP error' sink.
      *
+     * @param int|null $rawLength Out: raw body bytes as received, for the
+     *                            [phlix-omdb-041] admission pre-reject; left
+     *                            null when no body ever arrived
      * @return array<string, mixed>|null Decoded envelope or null on failure
      */
-    private function httpGetJsonCurl(string $url): ?array
+    private function httpGetJsonCurl(string $url, ?int &$rawLength = null): ?array
     {
         /** @var array{body: string, error: string, status?: int, retry_after?: ?string} $result */
         $result = ($this->curlTransport)($url);
@@ -1497,6 +1525,10 @@ final class OmdbApi
 
             return null;
         }
+
+        // [phlix-omdb-041] The body is in hand: its byte length rides out to
+        // the admission check, which pre-rejects on it before serialize().
+        $rawLength = strlen($result['body']);
 
         // [S-omdb-02] The transport carries its own status now; a legacy
         // seam without the key reads as 0 = unknown and skips the two
@@ -1736,6 +1768,11 @@ final class OmdbApi
      * [phlix-omdb-028] Store a validated lookup under the dedupe window,
      * pruning expired slots on sight and holding the entry ceiling. Inserted
      * last so the count eviction (oldest-first) never drops the fresh entry.
+     * [phlix-omdb-007] The replay cache's per-entry byte cap is the law here
+     * too: an envelope serializing past {@see self::MAX_CACHE_ENTRY_BYTES}
+     * is never memoized — it still reaches the caller, the slot simply stays
+     * free — so worst-case residency is 32 x 64 KiB = 2 MiB, not 32 x the
+     * 4 MiB transport body cap.
      *
      * @param array<string, mixed> $data Validated success envelope
      */
@@ -1745,6 +1782,13 @@ final class OmdbApi
             if (($entry['at'] + self::DEDUP_WINDOW_SEC) <= $now) {
                 unset($this->dedup[$seen]);
             }
+        }
+
+        // [phlix-omdb-007] Byte-cap law: the prune above ran regardless —
+        // expired slots die on sight — but the write is skipped when the
+        // envelope is larger than the ceiling a memo slot may retain.
+        if (strlen(serialize($data)) > self::MAX_CACHE_ENTRY_BYTES) {
+            return;
         }
 
         if (count($this->dedup) >= self::MAX_DEDUP_ENTRIES) {

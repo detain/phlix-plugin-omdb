@@ -3339,6 +3339,151 @@ final class OmdbApiTest extends TestCase
         $this->assertSame('Inception', $data['Title']);
     }
 
+    /**
+     * [phlix-omdb-007] The dedupe ledger holds the replay cache's per-entry
+     * byte cap: an envelope serializing past MAX_CACHE_ENTRY_BYTES is never
+     * memoized. The response law is untouched — the body still reaches the
+     * caller — and the next read of the same id simply redispatches, which is
+     * the quota cost the cap accepts in exchange for bounded residency
+     * (32 x 64 KiB, not 32 x the 4 MiB transport body cap). The cap is read
+     * from the class by reflection and the fixture sized from it, so the law
+     * is pinned without a live 4 MiB body.
+     */
+    public function test_dedup_memo_skips_an_envelope_past_the_byte_cap(): void
+    {
+        $cap = (new \ReflectionClass(OmdbApi::class))->getConstant('MAX_CACHE_ENTRY_BYTES');
+        if (!is_int($cap) || $cap < 1024) {
+            $this->fail('MAX_CACHE_ENTRY_BYTES seam must be an int >= 1024');
+        }
+
+        $big = str_repeat('x', $cap + 1024);
+        $calls = 0;
+        $fetcher = static function (string $url) use (&$calls, $big): array {
+            $calls++;
+
+            return ['Response' => 'True', 'Title' => 'Inception', 'Plot' => $big];
+        };
+        $api = new OmdbApi('key', true, 0, null, $fetcher);
+        $this->neutralizeRateLimitSleep($api);
+
+        $first = $api->getByImdbId('tt1375666');
+        $this->assertIsArray($first);
+        $this->assertSame($big, $first['Plot'], 'the oversized body must still reach the caller');
+
+        $dedup = (new \ReflectionProperty(OmdbApi::class, 'dedup'))->getValue($api);
+        $this->assertIsArray($dedup);
+        $this->assertCount(0, $dedup, 'an envelope past the byte cap must never occupy a memo slot');
+
+        $second = $api->getByImdbId('tt1375666');
+        $this->assertIsArray($second);
+        $this->assertSame(2, $calls, 'with no memo the second read must redispatch');
+
+        // Control: a within-cap envelope memoizes exactly as before, so the
+        // refusal is the byte cap and not the shape of the body.
+        $smallCalls = 0;
+        $small = new OmdbApi('key', true, 0, null, static function (string $url) use (&$smallCalls): array {
+            $smallCalls++;
+
+            return ['Response' => 'True', 'Title' => 'Inception'];
+        });
+        $this->neutralizeRateLimitSleep($small);
+
+        $this->assertIsArray($small->getByImdbId('tt1375666'));
+        $this->assertIsArray($small->getByImdbId('tt1375666'));
+        $this->assertSame(1, $smallCalls, 'a within-cap envelope must still be memoized');
+        $smallDedup = (new \ReflectionProperty(OmdbApi::class, 'dedup'))->getValue($small);
+        $this->assertIsArray($smallDedup);
+        $this->assertCount(1, $smallDedup);
+    }
+
+    /**
+     * [phlix-omdb-041] Admission pre-rejects on the RAW body length before
+     * serialize() is ever paid: this fixture's JSON is over the ceiling while
+     * its serialized form is comfortably under it (every `"` escapes to two
+     * bytes on the wire, one in the memo), so only the raw check can refuse
+     * it. The entry is denied the cache and still returned to the caller.
+     */
+    public function test_admission_pre_rejects_an_oversized_raw_body_before_serialize(): void
+    {
+        $cap = (new \ReflectionClass(OmdbApi::class))->getConstant('MAX_CACHE_ENTRY_BYTES');
+        if (!is_int($cap) || $cap < 1024) {
+            $this->fail('MAX_CACHE_ENTRY_BYTES seam must be an int >= 1024');
+        }
+
+        $payload = str_repeat('"', intdiv($cap, 2) + 512);
+        $body = json_encode(['Response' => 'True', 'Title' => 'Inception', 'Plot' => $payload]);
+        $this->assertIsString($body);
+
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($body, true);
+        $this->assertIsArray($decoded);
+        if (strlen($body) <= $cap || strlen(serialize($decoded)) > $cap) {
+            $this->fail('fixture must be raw-oversized with a within-cap serialized form');
+        }
+
+        // Verify-off routes the dispatch to the hard-capped cURL arm on every
+        // loop class ([phlix-omdb-010]), which is the arm that carries the raw
+        // byte length into admission.
+        $api = new OmdbApi('key', false, 3600);
+        $this->neutralizeRateLimitSleep($api);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => ['body' => $body, 'error' => '']);
+
+        $result = $api->getByImdbId('tt1375666');
+        $this->assertIsArray($result);
+        $this->assertSame($payload, $result['Plot'], 'a pre-rejected body must still reach the caller');
+
+        $cache = (new \ReflectionProperty(OmdbApi::class, 'cache'))->getValue($api);
+        $this->assertIsArray($cache);
+        $this->assertCount(0, $cache, 'a raw body past the ceiling must be refused admission');
+    }
+
+    /**
+     * [phlix-omdb-041] The serialized-size check STAYS as the borderline
+     * arbiter: this envelope's raw JSON sits under the ceiling while its
+     * serialized form sits over it (a flat list of one-char strings costs
+     * four bytes per element on the wire and nine in the memo), so the raw
+     * pre-reject passes and the serialize check must be the one that refuses.
+     */
+    public function test_admission_keeps_the_serialized_check_as_the_borderline_arbiter(): void
+    {
+        $cap = (new \ReflectionClass(OmdbApi::class))->getConstant('MAX_CACHE_ENTRY_BYTES');
+        if (!is_int($cap) || $cap < 1024) {
+            $this->fail('MAX_CACHE_ENTRY_BYTES seam must be an int >= 1024');
+        }
+
+        $body = json_encode([
+            'Response' => 'True',
+            'Title' => 'Inception',
+            'Bits' => array_fill(0, 10000, 'x'),
+        ]);
+        $this->assertIsString($body);
+
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($body, true);
+        $this->assertIsArray($decoded);
+        if (strlen($body) > $cap || strlen(serialize($decoded)) <= $cap) {
+            $this->fail('fixture must be raw-within-cap with an oversized serialized form');
+        }
+
+        $api = new OmdbApi('key', false, 3600);
+        $this->neutralizeRateLimitSleep($api);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => ['body' => $body, 'error' => '']);
+
+        $result = $api->getByImdbId('tt1375666');
+        $this->assertIsArray($result);
+        $this->assertSame('Inception', $result['Title']);
+
+        $cache = (new \ReflectionProperty(OmdbApi::class, 'cache'))->getValue($api);
+        $this->assertIsArray($cache);
+        $this->assertCount(0, $cache, 'a serialized form past the ceiling must still be refused');
+    }
+
     // ---------------------------------------------------------------
     // [phlix-omdb-003/004] Transport-side status classification, both
     // arms (S-omdb-02): the cURL arm refuses 3xx, both arms arm the key
