@@ -115,13 +115,16 @@ composer install
 vendor/bin/phpunit
 vendor/bin/phpstan analyse src --level=9
 vendor/bin/phpcs src --standard=PSR12
+vendor/bin/phpstan analyse -c phpstan-tests.neon
+vendor/bin/phpcs --standard=phpcs-tests.xml
 php scripts/security-audit-check.php
 ```
 
 The `composer-audit` job in `.github/workflows/test.yml` runs
 `php scripts/security-audit-check.php`, which audits the whole `composer.lock`
-(`require` and `require-dev`) and fails the job on any security advisory; see
-the script header for the full blocking policy.
+(`require` and `require-dev`) and fails the job on any security advisory that
+has not been explicitly acknowledged in `composer.json`'s audit-ignore list
+(see the script header for the policy).
 
 ## Data attribution and terms
 
