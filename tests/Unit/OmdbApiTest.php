@@ -695,7 +695,7 @@ final class OmdbApiTest extends TestCase
         $fake = OmdbFakeHttpClient::redirectingTo('http://evil.example/steal');
         $this->injectClient($api, $fake);
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt0111161'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt0111161'));
 
         $this->assertNull($result);
         $this->assertSame(['max' => 0], $fake->lastOptions['allow_redirects']);
@@ -712,7 +712,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi('key', true, 0);
         $this->injectClient($api, OmdbFakeHttpClient::redirectingTo('http://evil.example/', 302, false));
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt0111161'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt0111161'));
 
         $this->assertNull($result);
     }
@@ -1572,7 +1572,7 @@ final class OmdbApiTest extends TestCase
         $challenge = '<html><head>Attention Required! | Cloudflare</head></html>';
         $this->injectClient($api, OmdbFakeHttpClient::withBody($challenge));
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
 
         $this->assertNull($result);
         $this->assertCount(1, $logger->records);
@@ -1592,7 +1592,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
         $this->injectClient($api, OmdbFakeHttpClient::withBody('42'));
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
 
         $this->assertNull($result);
         $this->assertSame('OMDb HTTP error', $logger->records[0][1]);
@@ -1613,7 +1613,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
         $this->injectClient($api, OmdbFakeHttpClient::withBody($this->nestedJsonBody(17)));
 
-        $refused = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $refused = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
         $this->assertNull($refused, 'the 17-level vector must not be admitted');
         $this->assertCount(1, $logger->records);
         [, $message, $context] = $logger->records[0];
@@ -1624,7 +1624,7 @@ final class OmdbApiTest extends TestCase
         $calm = new OmdbApi(self::CANARY_KEY, true, 0, $calmLogger);
         $this->injectClient($calm, OmdbFakeHttpClient::withBody($this->nestedJsonBody(15)));
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $calm->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($calm, fn(): ?array => $calm->getByImdbId('tt1375666'));
         $this->assertIsArray($result, 'the 15-level control must decode and admit');
         $this->assertSame('Inception', $result['Title']);
         $this->assertCount(0, $calmLogger->records, 'a legal-depth document must not reach the sink');
@@ -1695,7 +1695,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi('key', true, 0);
         $this->injectClient($api, OmdbFakeHttpClient::withBody($body));
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
 
         $this->assertIsArray($result);
         $this->assertSame('Inception', $result['Title']);
@@ -1712,7 +1712,7 @@ final class OmdbApiTest extends TestCase
         $big = '{"Response":"True","Title":"' . str_repeat('A', 4 * 1024 * 1024 + 1) . '"}';
         $this->injectClient($api, OmdbFakeHttpClient::withBody($big));
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
 
         $this->assertNull($result);
         $this->assertSame('OMDb HTTP error', $logger->records[0][1]);
@@ -1728,7 +1728,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi('key', true, 0);
         $this->injectClient($api, OmdbFakeHttpClient::withBody($body));
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
 
         $this->assertIsArray($result);
     }
@@ -1806,20 +1806,44 @@ final class OmdbApiTest extends TestCase
      * async-arm tests must run under the one loop the transport law admits.
      * The loop is named by class string and never loaded, per [M-OMDB-13].
      *
+     * [phlix-omdb-036] Naming the loop is only half the admission: the async
+     * arm additionally needs a workerman generation whose Timer can sleep
+     * cooperatively, and this repo's LOCK generation (v4) ships no
+     * `Timer::sleep` at all — so a bare Fiber-loop dispatch here is honestly
+     * a cURL dispatch. A test that means to cover the async arm therefore
+     * hands over its instance and declares the v5 host it models; the
+     * sleepless pairing is covered on its own by
+     * test_fiber_loop_without_cooperative_sleep_reroutes_to_blocking_curl.
+     *
      * @template T
      * @param \Closure(): T $dispatch
      * @return T
      */
-    private function dispatchOnFiberLoop(\Closure $dispatch)
+    private function dispatchOnFiberLoop(OmdbApi $api, \Closure $dispatch)
     {
         $original = \Workerman\Worker::$eventLoopClass;
         \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Fiber';
+        $this->declareCooperativeSleep($api, true);
 
         try {
             return $dispatch();
         } finally {
             \Workerman\Worker::$eventLoopClass = $original;
         }
+    }
+
+    /**
+     * [phlix-omdb-036] Declare which workerman generation the instance is
+     * running on. The probe behind the third reroute arm is a reflection
+     * seam for exactly this: one lock generation cannot exercise both sides
+     * of a generation-dependent law, and leaving the reflection live would
+     * pin every async-arm test to the v4 answer.
+     */
+    private function declareCooperativeSleep(OmdbApi $api, bool $available): void
+    {
+        $probe = new \ReflectionProperty(OmdbApi::class, 'cooperativeSleepAvailable');
+        $probe->setAccessible(true);
+        $probe->setValue($api, static fn(): bool => $available);
     }
 
     /**
@@ -1866,7 +1890,7 @@ final class OmdbApiTest extends TestCase
         $this->fakeDrainingWait($api, $ticks);
         $this->injectClient($api, OmdbFakeHttpClient::neverCompletes());
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
 
         $this->assertNull($result, 'A transport that never calls back must resolve to null');
         $this->assertGreaterThan(0, $ticks, 'waitForResponse must sleep via the shared seam');
@@ -1952,7 +1976,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
         $this->injectFailingClient($api);
 
-        $results = $this->dispatchOnFiberLoop(fn(): array => $api->search('Inception'));
+        $results = $this->dispatchOnFiberLoop($api, fn(): array => $api->search('Inception'));
 
         $this->assertSame([], $results);
         $this->assertCount(1, $logger->records);
@@ -1974,7 +1998,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
         $this->injectFailingClient($api);
 
-        $details = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt0120737'));
+        $details = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt0120737'));
 
         $this->assertNull($details);
         $this->assertCount(1, $logger->records);
@@ -1995,7 +2019,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
         $this->injectFailingClient($api, 'Request to {url} timed out after 10 seconds');
 
-        $this->dispatchOnFiberLoop(fn(): array => $api->search('Batman'));
+        $this->dispatchOnFiberLoop($api, fn(): array => $api->search('Batman'));
 
         $this->assertCount(1, $logger->records);
         [, , $context] = $logger->records[0];
@@ -2104,7 +2128,7 @@ final class OmdbApiTest extends TestCase
         $property->setAccessible(true);
         $property->setValue($api, $client);
 
-        $this->dispatchOnFiberLoop(fn(): array => $api->search('Batman'));
+        $this->dispatchOnFiberLoop($api, fn(): array => $api->search('Batman'));
 
         $this->assertNotNull($client->lastUrl);
         $this->assertStringContainsString('apikey=' . self::CANARY_KEY, $client->lastUrl);
@@ -2855,7 +2879,7 @@ final class OmdbApiTest extends TestCase
             return ['body' => $body, 'error' => ''];
         });
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
 
         $this->assertIsArray($result);
         $this->assertSame('Inception', $result['Title']);
@@ -2905,7 +2929,7 @@ final class OmdbApiTest extends TestCase
         $this->fakeDrainingWait($api);
         $this->injectClient($api, OmdbFakeHttpClient::neverCompletes());
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt0120737'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt0120737'));
 
         $this->assertNull($result);
 
@@ -2927,7 +2951,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
         $this->injectFailingClient($api, 'transport diagnostic leaked ' . self::CANARY_KEY . ' without a parameter name');
 
-        $this->dispatchOnFiberLoop(fn(): array => $api->search('Batman'));
+        $this->dispatchOnFiberLoop($api, fn(): array => $api->search('Batman'));
 
         $this->assertCount(1, $logger->records);
         [, , $context] = $logger->records[0];
@@ -3065,7 +3089,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
         $this->injectClient($api, OmdbFakeHttpClient::withBody(''));
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
         $this->assertNull($result, 'the empty body must still resolve to null');
 
         $this->assertCount(1, $logger->records, 'exactly one warning per empty-body response');
@@ -3192,11 +3216,158 @@ final class OmdbApiTest extends TestCase
             return ['body' => '', 'error' => 'must not run'];
         });
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
 
         $this->assertIsArray($result);
         $this->assertSame('Inception', $result['Title']);
         $this->assertFalse($curlCalled, 'curl must not run under the Fiber loop the async arm completes on');
+    }
+
+    /**
+     * [phlix-omdb-036] Reflection pair for the sleep-legality arm: the SAME
+     * Fiber loop and the SAME verify-on posture take opposite transports on
+     * opposite workerman generations. Declaring the sleep unavailable (the
+     * mismatched install the finding describes — a Fiber-labelled loop whose
+     * Timer has no sleep()) must reroute to the bounded cURL arm, because
+     * every wait tick would fall through the seam to raw usleep and never
+     * pump; declaring it available must keep the async arm. The pair is what
+     * proves arm 3 is INDEPENDENT of arm 1: the loop class string alone no
+     * longer admits anything.
+     */
+    public function test_sleep_legality_arm_gates_the_fiber_loop_in_both_directions(): void
+    {
+        $body = json_encode(['Response' => 'True', 'Title' => 'Inception']);
+        $this->assertIsString($body);
+        $transport = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $transport->setAccessible(true);
+        $original = \Workerman\Worker::$eventLoopClass;
+
+        // Leg 1: Fiber loop, no cooperative sleep -> the blocking cURL arm.
+        $sleepless = new OmdbApi('key', true, 0);
+        $sleeplessClient = OmdbFakeHttpClient::withBody($body);
+        $this->injectClient($sleepless, $sleeplessClient);
+        $curlUrl = null;
+        $transport->setValue($sleepless, static function (string $url) use (&$curlUrl, $body): array {
+            $curlUrl = $url;
+
+            return ['body' => $body, 'error' => ''];
+        });
+
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Fiber';
+        $this->declareCooperativeSleep($sleepless, false);
+        try {
+            $slept = $sleepless->getByImdbId('tt1375666');
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertIsArray($slept);
+        $this->assertNotNull(
+            $curlUrl,
+            'a Fiber-labelled loop whose Timer cannot sleep must take the bounded cURL arm'
+        );
+        $this->assertNull(
+            $sleeplessClient->lastUrl,
+            'the async client must never dial behind a wait that cannot yield'
+        );
+
+        // Leg 2: the same loop with a cooperative sleep -> async arm, cURL untouched.
+        $yielding = new OmdbApi('key', true, 0);
+        $yieldingClient = OmdbFakeHttpClient::withBody($body);
+        $this->injectClient($yielding, $yieldingClient);
+        $curlRan = false;
+        $transport->setValue($yielding, static function (string $url) use (&$curlRan): array {
+            $curlRan = true;
+
+            return ['body' => '', 'error' => 'must not run'];
+        });
+
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Fiber';
+        $this->declareCooperativeSleep($yielding, true);
+        try {
+            $async = $yielding->getByImdbId('tt0111161');
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertIsArray($async);
+        $this->assertFalse($curlRan, 'with a cooperative sleep the Fiber loop keeps the async arm');
+        $this->assertNotNull($yieldingClient->lastUrl, 'the async client must dial once the tick can yield');
+    }
+
+    /**
+     * [phlix-omdb-036] The probe seam defaults to the real reflection, never
+     * to a permissive constant: on this repo's LOCK generation (workerman v4,
+     * whose Timer has no sleep) a fresh instance must report the cooperative
+     * sleep as unavailable. That is the honest baseline the tests above
+     * override — if the default ever flipped to true, every Fiber-loop test
+     * would be asserting an async arm this package set cannot run.
+     */
+    public function test_cooperative_sleep_probe_defaults_to_the_loaded_generation(): void
+    {
+        $api = new OmdbApi('key', true, 0);
+
+        $probe = new \ReflectionProperty(OmdbApi::class, 'cooperativeSleepAvailable');
+        $probe->setAccessible(true);
+        $default = $probe->getValue($api);
+        $this->assertInstanceOf(\Closure::class, $default);
+        $observed = $default();
+        $this->assertIsBool($observed);
+
+        $this->assertSame(
+            method_exists(\Workerman\Timer::class, 'sleep'),
+            $observed,
+            'the probe must mirror the loaded workerman generation, not a fixed answer'
+        );
+        $this->assertFalse(
+            $observed,
+            'this repo locks workerman v4, whose Timer carries no sleep() — the arm must be live here'
+        );
+    }
+
+    /**
+     * [phlix-omdb-014] The widened contract has to be stated where a
+     * contributor reads it, and the false mirror claim has to stay dead. The
+     * shipped predicate is a strict SUPERSET of the host helper
+     * `EventLoopTls::requiresBlockingCurl()` (which asks only https and
+     * Swoole), not a restatement of it, and the README must say turning
+     * verification off changes the transport and not only the trust — the
+     * host registry row (server docs/BLOCKING_IO_EXCEPTIONS.md, Exception 10)
+     * still carries the stale Swoole-only mirror wording and can only be
+     * fixed by a server lane, so this pin is what keeps the plugin honest.
+     */
+    public function test_widened_reroute_contract_is_documented_and_the_mirror_claim_is_dead(): void
+    {
+        $src = self::readSource(__DIR__ . '/../../src/OmdbApi.php');
+        $readme = self::readSource(__DIR__ . '/../../README.md');
+
+        $this->assertStringContainsString('THE WIDENED CONTRACT', $src, 'the predicate must state its own contract');
+        $this->assertStringContainsString(
+            'NOT a string-compare mirror',
+            $src,
+            'the mirror claim is corrected in the negative'
+        );
+        $this->assertStringContainsString('strict superset', $src, 'the relation to the host helper must be named');
+        $this->assertStringContainsString(
+            'EventLoopTls::requiresBlockingCurl()',
+            $src,
+            'the superseded host helper must be cited'
+        );
+        $this->assertStringContainsString(
+            'Select, Ev, Event, Swow',
+            $src,
+            'the other non-pumping loops must stay costed'
+        );
+        $this->assertStringNotContainsString(
+            'is a string-compare mirror',
+            $src,
+            'the false mirror claim must not return'
+        );
+        $this->assertStringContainsString(
+            'disabling verification also routes every lookup through the bounded blocking cURL transport',
+            $readme,
+            'the README TLS bullet must disclose the transport consequence [phlix-omdb-059]'
+        );
     }
 
     /**
@@ -3223,6 +3394,7 @@ final class OmdbApiTest extends TestCase
 
         $original = \Workerman\Worker::$eventLoopClass;
         \Workerman\Worker::$eventLoopClass = '\\Workerman\\Events\\Fiber';
+        $this->declareCooperativeSleep($api, true);
         try {
             $result = $api->getByImdbId('tt1375666');
         } finally {
@@ -3262,7 +3434,7 @@ final class OmdbApiTest extends TestCase
 
         $this->injectClient($api, OmdbFakeHttpClient::neverCompletes());
 
-        $result = $this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666'));
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
 
         $this->assertNull($result);
         $this->assertLessThanOrEqual(5, $ticks, 'the deadline must stop the loop on clock, not tick count');
@@ -3765,7 +3937,7 @@ final class OmdbApiTest extends TestCase
         $this->injectClient($api, $client);
         $this->neutralizeRateLimitSleep($api);
 
-        $this->assertNull($this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
         $this->assertTrue($api->isOverLimitCoolingDown(), 'status alone arms the async arm too');
 
         $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
@@ -3774,7 +3946,7 @@ final class OmdbApiTest extends TestCase
         $this->assertLessThanOrEqual(time() + 47, $until);
 
         // Second call: suppressed by the cooldown gate — nothing reaches the client.
-        $this->assertNull($this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
         $this->assertCount(1, $client->wireUrls, 'the cooldown suppresses the retry storm at the gate');
 
         $this->assertCount(2, $logger->records);
@@ -3799,7 +3971,7 @@ final class OmdbApiTest extends TestCase
         $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
         $this->injectClient($api, OmdbFakeHttpClient::withBody('<html>Forbidden</html>', 403));
 
-        $this->assertNull($this->dispatchOnFiberLoop(fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
         $this->assertTrue($api->isOverLimitCoolingDown());
 
         $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);

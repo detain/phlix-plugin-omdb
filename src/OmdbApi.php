@@ -330,6 +330,27 @@ final class OmdbApi
     private \Closure $timerSleep;
 
     /**
+     * Generation probe behind the async-arm admission
+     * ([phlix-omdb-036], {@see requiresBlockingCurl()}): whether the
+     * host-provided `Workerman\Timer` carries the cooperative `sleep()` the
+     * wait spin yields through. Defaults to the same reflection the
+     * {@see $timerSleep} seam selects on at call time, lifted into a seam so
+     * both directions of the law are assertable on this repo's single lock
+     * generation — v4, where the method does not exist. Without it every
+     * Fiber-loop test in the suite would silently ride the cURL arm instead
+     * of the async arm it claims to cover.
+     *
+     * Deliberately NOT consulted by the sleep call itself: a test that
+     * declares a v5 host must never make src call a method the lock does not
+     * have, so the closure behind {@see $timerSleep} keeps its own literal
+     * `method_exists` guard.
+     *
+     * @var \Closure(): bool
+     * @internal Tests only.
+     */
+    private \Closure $cooperativeSleepAvailable;
+
+    /**
      * Shared HTTP client instance.
      */
     private ?Client $httpClient = null;
@@ -403,6 +424,12 @@ final class OmdbApi
                 usleep((int) round($seconds * 1_000_000));
             }
         };
+        // [phlix-omdb-036] The same reflection, lifted so the admission can
+        // state it. This is the literal check, not a copy of the closure
+        // above: on the lock generation it answers false, which is why the
+        // Fiber-admitted async arm is only assertable against a declared v5
+        // host (see the seam property docblock).
+        $this->cooperativeSleepAvailable = static fn(): bool => method_exists(Timer::class, 'sleep');
     }
 
     /**
@@ -758,7 +785,12 @@ final class OmdbApi
         // false-timeout. [phlix-omdb-010] The same gate also reroutes every
         // verify-off dispatch: an unverified stream is attacker-writable,
         // and only the cURL arm's cap is hard, so such bytes never reach the
-        // async buffer.
+        // async buffer. [phlix-omdb-036] And it reroutes a Fiber-labelled
+        // loop whose workerman generation has no Timer::sleep, where the
+        // spin would busy-block instead of yielding. The three arms are the
+        // whole contract; see {@see requiresBlockingCurl()} for why that
+        // makes this a superset of the host's EventLoopTls helper, not a
+        // mirror of it.
         if ($this->requiresBlockingCurl($url) === true) {
             $curlRawLength = null;
             $response = $this->httpGetJsonCurl($url, $curlRawLength);
@@ -1438,7 +1470,35 @@ final class OmdbApi
     }
 
     /**
-     * Whether the current event loop forces the blocking cURL transport.
+     * Whether the current dispatch must take the blocking cURL transport.
+     *
+     * THE WIDENED CONTRACT — what this predicate is now, and what it
+     * replaces. An https dispatch reroutes to the bounded blocking cURL arm
+     * when ANY of three independent arms holds:
+     *
+     * 1. the event loop is not the Fiber/Revolt adapter ([phlix-omdb-001]);
+     * 2. certificate verification is off ([phlix-omdb-010]);
+     * 3. the loaded workerman generation has no cooperative `Timer::sleep`
+     *    at all ([phlix-omdb-036], the seam
+     *    {@see $cooperativeSleepAvailable}).
+     *
+     * This supersedes the Swoole-only law this predicate was born with, and
+     * it is NOT a string-compare mirror of the host's
+     * `Phlix\Common\Http\EventLoopTls::requiresBlockingCurl()`: that server
+     * helper asks only `https && $eventLoopClass === Swoole`
+     * (phlix-server src/Common/Http/EventLoopTls.php), while this one is a
+     * strict superset — every loop the server helper admits except the
+     * Fiber-driven one (arm 1), plus the Fiber loop itself under two further
+     * conditions the server class never inspects. The plugin cannot import a
+     * server class, so the old "restates the same comparison" framing was
+     * never literally true; asserting the mirror is what let the shipped
+     * predicate drift past the registry wording. The host registry row
+     * (phlix-server docs/dev/BLOCKING_IO_EXCEPTIONS.md, Exception 10,
+     * registered 2026-11-12 Swoole-only) is stale against all three arms and
+     * needs an addendum row; that is a server-repo edit, out of reach for a
+     * plugin lane, so it is reported for closeout collection instead.
+     *
+     * Why each arm blocks:
      *
      * [phlix-omdb-001] The async arm is only structurally able to complete
      * when the wait spin inside {@see waitForResponse()} yields to the very
@@ -1447,18 +1507,16 @@ final class OmdbApi
      * {@see \Workerman\Worker}::$eventLoopClass: only the Fiber/Revolt
      * adapter resumes the tick cooperatively while pumping its own stream
      * watchers; the Swoole adapter sleeps but its TLS reads stall after the
-     * handshake (the estate event-loop TLS law, [PG-194], phlix-server
-     * src/Common/Http/EventLoopTls.php — and production pins Swoole at
-     * phlix-server start.php); every other value — empty (a v4 worker or a
-     * bare test bench, where Timer::sleep does not even exist), plain
-     * Select, Ev, Event, Swow — falls through to a raw usleep that never
-     * pumps at all. On any of those, an https cache miss used to select the
-     * async arm, burn HTTP_TIMEOUT_SEC plus the +1 s backstop inside a spin
-     * no callback could ever interrupt, and die null. So the async arm is
-     * now admitted on exactly one loop class — and only with certificate
-     * verification on, per the [phlix-omdb-010] arm below; every other
-     * https dispatch reroutes to the bounded blocking cURL transport.
-     * Detection stays a
+     * handshake (the estate event-loop TLS law, [PG-194], and production
+     * pins Swoole at phlix-server start.php); every other value — empty (a
+     * bare test bench), plain Select, Ev, Event, Swow — falls through to a
+     * raw usleep that never pumps at all. On any of those, an https cache
+     * miss used to select
+     * the async arm, burn HTTP_TIMEOUT_SEC plus the +1 s backstop inside a
+     * spin no callback could ever interrupt, and die null. So the async arm
+     * is admitted on exactly one loop class — and only with the other two
+     * arms clear; every other https dispatch reroutes to the bounded
+     * blocking cURL transport. Detection of the loop stays a
      * plain string check of $eventLoopClass — the class is never loaded and
      * ext-swoole is never required here [M-OMDB-13]. Blocking the worker is
      * the registered, measured posture: a bounded ≤HTTP_TIMEOUT_SEC stall
@@ -1467,16 +1525,28 @@ final class OmdbApi
      * is belt code not present in any released server tag — see the class
      * header [phlix-omdb-008]) beats a request that can never complete.
      *
-     * [phlix-omdb-010] The second arm is the SSL posture, not the loop:
-     * when {@see tlsContext()} is in the verify-off opt-out, any
-     * intercepting hop controls the bytes this client receives, and the
-     * async arm's size cap ({@see MAX_RESPONSE_BYTES}) is only advisory —
-     * it fires after the vendored client has already buffered the whole
-     * body. A hostile stream could therefore inflate worker memory without
-     * bound before the post-buffer rejection lands. The cURL arm enforces
-     * the same cap mid-stream, so verify-off https dispatches reroute to it
-     * on EVERY loop class, Fiber included: an attacker-controlled stream
-     * never meets the async buffer.
+     * [phlix-omdb-010] Arm 2 is the SSL posture, not the loop: when
+     * {@see tlsContext()} is in the verify-off opt-out, any intercepting hop
+     * controls the bytes this client receives, and the async arm's size cap
+     * ({@see MAX_RESPONSE_BYTES}) is only advisory — it fires after the
+     * vendored client has already buffered the whole body. A hostile stream
+     * could therefore inflate worker memory without bound before the
+     * post-buffer rejection lands. The cURL arm enforces the same cap
+     * mid-stream, so verify-off https dispatches reroute to it on EVERY loop
+     * class, Fiber included: an attacker-controlled stream never meets the
+     * async buffer. That is why turning verification off is not merely a
+     * trust decision — it re-times the worker even on the one loop the async
+     * arm would otherwise ride.
+     *
+     * [phlix-omdb-036] Arm 3 is the sleep legality, and it is INDEPENDENT of
+     * arm 1: the loop class names the adapter, not the package generation.
+     * A host running workerman 4's class set while $eventLoopClass says
+     * Fiber passes arm 1, then every waitForResponse tick falls through the
+     * {@see $timerSleep} seam to raw usleep — up to HTTP_TIMEOUT_SEC + 1 s of
+     * worker-blocking busy-wait behind a loop that never pumps, which is the
+     * exact 001/018 failure mode reached through the other door. Blocking is
+     * the right answer there too, and it is the honest one: the async arm
+     * cannot deliver on that pairing.
      */
     private function requiresBlockingCurl(string $url): bool
     {
@@ -1489,6 +1559,13 @@ final class OmdbApi
         // and only the cURL transport caps them as a hard bound — take it
         // regardless of the loop class.
         if ($this->useSslVerification === false) {
+            return true;
+        }
+
+        // [phlix-omdb-036] Sleep-legality arm: a Fiber-labelled loop on a
+        // package set without Timer::sleep would busy-block the wait spin, so
+        // the async arm is admitted only where the tick can actually yield.
+        if (($this->cooperativeSleepAvailable)() === false) {
             return true;
         }
 
