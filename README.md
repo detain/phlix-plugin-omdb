@@ -42,13 +42,35 @@ The plugin is unsigned by design — install via the Phlix admin UI:
    https://raw.githubusercontent.com/detain/phlix-plugin-omdb/master/plugin.json
    ```
 
-4. The server downloads the manifest, validates it, runs `composer install --no-dev`,
-   and stores a row in the `plugins` table. The plugin lands **disabled** by default.
-5. Enter your OMDb API key in the plugin settings (get one at [OMDb API](https://www.omdbapi.com/apikey.aspx)).
-6. Turn the **Enable OMDb lookups** (`enabled`) setting on in the same dialog. It is a
-   second, separate switch and it defaults to off: while it is off the plugin performs no
-   lookups at all, even with a valid API key saved.
-7. Flip the toggle in the table to enable it.
+4. The server queues the install as an async job: the request returns `202` with a job
+   id, whose state (`queued → running → done|failed`) you poll at
+   `GET /api/v1/admin/plugins/jobs/{id}`. The worker then downloads the manifest,
+   validates it, runs `composer install --no-dev --no-scripts --no-plugins` (plus
+   `--no-interaction --no-progress --no-ansi` for quiet non-interactive output), and
+   stores a row in the `plugins` table. The `--no-scripts` / `--no-plugins` flags are
+   security load-bearing: they stop any post-install script or third-party composer
+   plugin shipped inside the fetched package from executing arbitrary code as the
+   server user. The plugin lands **disabled** by default.
+
+   Note that installs track **master**, not the latest tagged release: the URL above
+   always serves master's `plugin.json`. Published tags are listed on the
+   [releases page](https://github.com/detain/phlix-plugin-omdb/releases); see the
+   version disclosure at the top of [CHANGELOG.md](CHANGELOG.md) for what the current
+   master release-prep entry means for a self-hosted install.
+
+5. On the Plugins page, open the plugin's **Settings** dialog, enter your OMDb API key
+   (get one at [OMDb API](https://www.omdbapi.com/apikey.aspx)), and Save.
+6. In the same dialog, turn on the **Enable OMDb lookups** (`enabled`) setting — the
+   *in-settings* switch. It is separate from the Plugins-list toggle in step 7 and
+   defaults to off: while it is off the plugin performs no lookups at all, even with
+   a valid API key saved.
+7. Last, flip the plugin's **registration toggle in the Plugins list** — the host-side
+   switch that makes the plugin active in the server. Configure first (steps 5–6),
+   then register (this step): the list toggle controls registration, the `enabled`
+   setting controls lookups, and both must be on. Doing only one leaves you with a
+   registered-but-inert plugin (toggle on, setting off) or a
+   configured-but-unregistered one (setting on, toggle off) — different failure surfaces, same
+   silent zero-results symptom.
 
 ### Runtime dependencies (host-provided)
 
