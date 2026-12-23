@@ -217,9 +217,9 @@ final class OmdbApi
      * single long-lived worker may retain. Uncapped, every cacheable envelope
      * this process ever saw stayed resident for the life of the process. The
      * admission path evicts least-recently-used entries past this count.
-     * Sized generously for a hot enrichment day: a real title envelope is a
-     * few KB, so 256 entries are typically well under 1 MiB even at the
-     * per-entry ceiling below.
+     * Sized generously for a hot enrichment day: 256 x 64 KiB = 16 MiB
+     * worst-case at the per-entry ceiling below, typically far less with
+     * real OMDb envelopes.
      */
     private const MAX_CACHE_ENTRIES = 256;
 
