@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Plugins\Metadata\Omdb\Tests;
 
+use Phlix\Plugins\Metadata\Omdb\OmdbApi;
 use Phlix\Plugins\Metadata\Omdb\OmdbSettings;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -239,6 +240,59 @@ final class OmdbManifestParityTest extends TestCase
         );
     }
 
+    /**
+     * [phlix-omdb-052] The cache TTL default lives on THREE sources: the
+     * plugin.json manifest, OmdbSettings::DEFAULT_CACHE_TTL_SECONDS (which
+     * binds the settings constructor and the fromArray() fallback, and whose
+     * manifest agreement the default tests above already pin), and
+     * OmdbApi::__construct()'s own $cacheTtlSeconds default — the value a
+     * direct constructor caller (tests, future wiring) gets instead of the
+     * settings trio. [S-omdb-17] bound the first two; this binds the third.
+     * Every pair is asserted equal, so moving any one source reddens the
+     * suite with the other two named.
+     */
+    public function test_omdb_api_ttl_constructor_default_is_bound_into_the_parity_trio(): void
+    {
+        $manifestDefault = $this->manifestSettings()['cache_ttl_seconds']['default'];
+        $settingsDefault = (new ReflectionClass(OmdbSettings::class))->getConstant('DEFAULT_CACHE_TTL_SECONDS');
+        $apiDefault = $this->apiCacheTtlDefault();
+
+        $this->assertIsInt(
+            $manifestDefault,
+            'The plugin.json cache_ttl_seconds default must be an integer for this pin; '
+            . 'OmdbApi::__construct() and OmdbSettings::DEFAULT_CACHE_TTL_SECONDS are the other two trio members.'
+        );
+        $this->assertIsInt(
+            $settingsDefault,
+            'OmdbSettings::DEFAULT_CACHE_TTL_SECONDS did not resolve to an integer via reflection — it was '
+            . 'renamed or removed; OmdbApi::__construct() and the plugin.json default are the other two trio members.'
+        );
+        $this->assertIsInt(
+            $apiDefault,
+            'OmdbApi::__construct() carries no integer cacheTtlSeconds default — the plugin.json and '
+            . 'OmdbSettings::DEFAULT_CACHE_TTL_SECONDS members have nothing to bind to on the API side.'
+        );
+
+        $this->assertSame(
+            $settingsDefault,
+            $apiDefault,
+            'OmdbApi::$cacheTtlSeconds constructor default and OmdbSettings::DEFAULT_CACHE_TTL_SECONDS drifted: '
+            . 'the plugin.json cache_ttl_seconds default is the third member — move all sources in the same commit.'
+        );
+        $this->assertSame(
+            $manifestDefault,
+            $apiDefault,
+            'OmdbApi::$cacheTtlSeconds constructor default and the plugin.json cache_ttl_seconds default drifted: '
+            . 'OmdbSettings::DEFAULT_CACHE_TTL_SECONDS is the third member — move all sources in the same commit.'
+        );
+        $this->assertSame(
+            $manifestDefault,
+            $settingsDefault,
+            'OmdbSettings::DEFAULT_CACHE_TTL_SECONDS and the plugin.json cache_ttl_seconds default drifted: '
+            . 'OmdbApi::$cacheTtlSeconds constructor default is the third member — move all sources in the same commit.'
+        );
+    }
+
     public function test_minimum_server_version_is_pinned_with_justification(): void
     {
         $manifest = $this->manifest();
@@ -403,6 +457,27 @@ final class OmdbManifestParityTest extends TestCase
         }
 
         return $defaults;
+    }
+
+    /**
+     * The OmdbApi::__construct() cacheTtlSeconds parameter default, read via
+     * reflection: the parameter is promoted, so the default lives on the
+     * parameter, not the property — same read law as constructorDefaults()
+     * uses on the settings side.
+     */
+    private function apiCacheTtlDefault(): mixed
+    {
+        foreach ((new ReflectionMethod(OmdbApi::class, '__construct'))->getParameters() as $param) {
+            if ($param->getName() === 'cacheTtlSeconds') {
+                return $param->isDefaultValueAvailable() ? $param->getDefaultValue() : null;
+            }
+        }
+
+        $this->fail(
+            'OmdbApi::__construct() no longer has a cacheTtlSeconds parameter — the API-side TTL default '
+            . 'moved or was renamed; the plugin.json and OmdbSettings::DEFAULT_CACHE_TTL_SECONDS members '
+            . 'of the trio have nothing to bind against. Update this guard deliberately.'
+        );
     }
 
     private function camel(string $key): string
