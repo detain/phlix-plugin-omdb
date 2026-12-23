@@ -616,6 +616,12 @@ final class OmdbApiTest extends TestCase
      * array — not merely that a Client builds — is what keeps TLS on.
      * Pinned with assertSame on the whole ssl block: any missing, extra,
      * or reordered key reddens this before it can silently opt out.
+     *
+     * [phlix-omdb-012] The same pin carries connect_timeout: the vendored
+     * pool defaults it to 30s (ConnectionPool.php:47 at lock gen), so the
+     * async arm must state 10 explicitly for parity with the cURL arm's
+     * CURLOPT_CONNECTTIMEOUT — a stalled connect may not outlive the
+     * advertised budget while holding a pool socket.
      */
     public function test_http_client_options_verify_tls_by_default(): void
     {
@@ -629,9 +635,14 @@ final class OmdbApiTest extends TestCase
         }
 
         $this->assertSame(
-            ['timeout', 'context'],
+            ['timeout', 'connect_timeout', 'context'],
             array_keys($options),
-            'only the generation-neutral constructor keys may be sent',
+            'only the generation-neutral keys may be sent, plus sanctioned connect_timeout',
+        );
+        $this->assertSame(
+            10,
+            $options['connect_timeout'],
+            'the async arm must not ride the vendor 30s connect default',
         );
         $this->assertSame(
             ['ssl' => [

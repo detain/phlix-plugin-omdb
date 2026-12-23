@@ -1274,7 +1274,10 @@ final class OmdbApi
      * the surface common to both generations is used: `Client::request($url,
      * $options)` with 'success'/'error' callbacks and a stream body on the
      * Response — anything generation-specific (Timer::sleep above, protocol
-     * classes, option keys beyond timeout/context) is forbidden in src/.
+     * classes, option keys beyond timeout/context) is forbidden in src/,
+     * with one sanctioned exception: the [phlix-omdb-012] connect_timeout
+     * constructor key (see {@see httpClientOptions()} for why it earns its
+     * way past this law).
      * Aligning require-dev with the host generation would re-resolve the
      * whole pinned lock (S440 audit-gate churn) — owner-gated, deliberately
      * not done in a fix lane; the seam tests pin this file's neutrality.
@@ -1314,9 +1317,21 @@ final class OmdbApi
      * Constructor options for the shared HTTP client.
      *
      * Generation-neutral per [M-OMDB-13] above: `timeout` and `context` are
-     * the two keys both vendored and host http-client generations honor.
+     * the keys both vendored and host http-client generations honor.
      * Pinned in full by tests — a key or shape drift here reddens before it
      * can silently turn TLS verification back off.
+     *
+     * [phlix-omdb-012, NET-002] `connect_timeout` is the one exception to
+     * that neutrality, admitted deliberately: the vendored pool defaults it
+     * to 30 s (workerman/http-client ConnectionPool.php:47, lock gen
+     * v1.0.11), so a TCP-stalled connect keeps its pool socket for three
+     * times the advertised budget even though {@see waitForResponse()} has
+     * already abandoned the caller at HTTP_TIMEOUT_SEC + 1 s — repeats then
+     * queue behind sockets nobody is waiting for any more. 10 s restores
+     * parity with the cURL arm's CURLOPT_CONNECTTIMEOUT. Host-generation
+     * (~3.1) semantics are unverifiable offline, disclosed: worst case that
+     * generation ignores the key and the 30 s window stands, which is the
+     * status quo ante and never a longer stall.
      *
      * @return array<string, mixed>
      */
@@ -1324,6 +1339,7 @@ final class OmdbApi
     {
         return [
             'timeout' => self::HTTP_TIMEOUT_SEC,
+            'connect_timeout' => self::HTTP_TIMEOUT_SEC,
             'context' => $this->tlsContext(),
         ];
     }
