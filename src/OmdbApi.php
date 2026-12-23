@@ -1333,6 +1333,15 @@ final class OmdbApi
      * generation ignores the key and the 30 s window stands, which is the
      * status quo ante and never a longer stall.
      *
+     * Known window, deliberately left open: when the rebuild policy in
+     * OmdbPlugin::configure() ([M-OMDB-06] + [phlix-omdb-017]) discards a
+     * self-built transport, the next build replaces the Client and the old
+     * ConnectionPool goes with it UNDRAINED — sockets still connecting or
+     * in flight ride out their own timeouts instead of being drained
+     * first. The cure is owned by the S-omdb-013 seat; this step's
+     * acceptance keeps the behavior a documented known window, and this
+     * paragraph is that documentation.
+     *
      * @return array<string, mixed>
      */
     private function httpClientOptions(): array
