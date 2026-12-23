@@ -49,12 +49,19 @@ use Workerman\Worker;
  * store (persisting across restarts is a known follow-up). The intended
  * belt is the host-side `SourceRateLimiter` in phlix-server (which paces
  * omdb dispatch at ~90s), but NO released phlix-server tag carries it as of
- * this writing (measured 2026-12-01 against v1.0.0 and v1.2.0-v1.2.3: all
- * predate its addition) — on any installed release, this cooldown is the
- * ONLY quota guard: braces today, belt only when a belt-carrying server
- * ships. `phlix_min_server_version` therefore stays at the value the plugin
- * functionally needs and may only be raised to the first server tag that
- * actually ships the belt. [phlix-omdb-008]
+ * the census date {@see self::MIN_SERVER_BELT_CENSUS_DATE} (measured
+ * against v1.0.0 and v1.2.0-v1.2.3: all predate its addition) — on any
+ * installed release, this cooldown is the ONLY quota guard: braces today,
+ * belt only when a belt-carrying server ships. The same census measured a
+ * second, bigger fact: the consult chain that is this plugin's whole
+ * purpose — the 2026-07-21+ enrichment chain (`PluginSourceConsultation`,
+ * `PluginMetadataEnricher`, `BackgroundEnrichmentSubscriber`; server
+ * commits aa16e46f/2498dbd5) — is master-only, so released server tags
+ * through v1.2.3 never call this plugin at all (it installs, registers and
+ * passes its manifest check, then sits unconsulted). `phlix_min_server_version`
+ * therefore stays at the value the plugin functionally needs and may only
+ * be raised to the first server tag that actually ships the belt and the
+ * chain. [phlix-omdb-008, phlix-omdb-003, phlix-omdb-047]
  *
  * ## Dependency posture (host-provided runtime)
  *
@@ -71,6 +78,20 @@ use Workerman\Worker;
  */
 final class OmdbApi
 {
+    /**
+     * Date the "no released phlix-server tag carries the SourceRateLimiter
+     * belt or the 2026-07-21+ enrichment chain" census was measured against
+     * the server's tag list (v1.0.0 and v1.2.0-v1.2.3; verified with
+     * `git merge-base --is-ancestor` on the belt and chain commits). This
+     * is a stale-able measurement, not a law: the first belt/chain-carrying
+     * tag flips plugin.json's phlix_min_server_version, the class docblock
+     * and the README disclosure row together. The self-skipping staleness
+     * guard (tests/Unit/OmdbServerBeltCensusTest.php) trips a loud RE-VERIFY
+     * skip when this date passes its shelf life, so the census is re-run
+     * rather than trusted past its expiry. [phlix-omdb-047]
+     */
+    public const MIN_SERVER_BELT_CENSUS_DATE = '2026-12-01';
+
     /**
      * OMDb API host — the single origin this client ever dials. Pinned as
      * the TLS `peer_name` so certificate-name verification is explicit on

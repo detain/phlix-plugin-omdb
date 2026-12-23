@@ -22,10 +22,11 @@ owns writing ratings and Phlix's rating aggregation.
   ratified posture, not a fallback edge: the host registers it as
   **Exception 10 — "OMDb plugin https lookups routed to blocking cURL"** in
   `docs/dev/BLOCKING_IO_EXCEPTIONS.md` of [phlix-server](https://github.com/detain/phlix-server)
-  (registered 2026-11-12, OMB-6). The stall is bounded by the 10 s request
+  (registered 2026-11-12, OMB-6; the register lives on server **master** —
+  released phlix-server tags through v1.2.3 carry no such registry). The stall is bounded by the 10 s request
   timeout on a quota-paced enrichment call — a request that can never
   complete is the alternative being avoided
-- **Rate limiting** — fixed minimum spacing between calls (0.25s), plus an automatic pause until the next UTC midnight once OMDb reports that your API key has used up its daily request allowance; the interval is not a setting. Note the pacing is **per-instance and best-effort**: each client instance paces only its own dispatches, so N worker processes — and any script using the same key out-of-band — share one daily budget without coordination. Treat the 0.25s spacing as burst protection within a single instance, not quota enforcement across the key. A cross-instance host pacer (`SourceRateLimiter`, ~90s spacing for omdb) exists only in **unreleased** phlix-server code — no released server tag carries it, so until your host runs a belt-carrying release, this plugin's own cooldown is the only daily-budget guard
+- **Rate limiting** — fixed minimum spacing between calls (0.25s), plus an automatic pause until the next UTC midnight once OMDb reports that your API key has used up its daily request allowance; the interval is not a setting. Note the pacing is **per-instance and best-effort**: each client instance paces only its own dispatches, so N worker processes — and any script using the same key out-of-band — share one daily budget without coordination. Treat the 0.25s spacing as burst protection within a single instance, not quota enforcement across the key. A cross-instance host pacer (`SourceRateLimiter`, ~90s spacing for omdb) exists only in **unreleased** phlix-server code — no released server tag carries it (as of 2026-12-01), so until your host runs a belt-carrying release, this plugin's own cooldown is the only daily-budget guard. The same census found the consult chain itself is unreleased: released server tags through v1.2.3 never call this plugin at all — see the disclosure under [What it does](#what-it-does)
 - **Response caching** — configurable in-memory cache TTL to reduce API calls (`0` disables the cache; capped at 30 days)
 - **TLS verification toggle** — advanced escape hatch that disables certificate checking. OMDb authenticates with your key in the URL **query string**, so unverified TLS lets an intercepting hop harvest the API key. Keep it on; use off only when debugging behind a proxy you control
 - **Pure read** — `getDetails()` fetches and shapes data only; `onEnable()` does no network or DB I/O and never throws on a missing key
@@ -111,6 +112,16 @@ The `api_key` setting is required. Request a free key at
 <https://www.omdbapi.com/apikey.aspx> — the free tier allows 1,000 requests/day.
 
 ## What it does
+
+> **Released-tag disclosure (as of 2026-12-01):** the flow below is
+> master-only. This plugin is consulted only by hosts carrying the
+> **2026-07-21+ enrichment chain** (`PluginSourceConsultation`,
+> `PluginMetadataEnricher`, `BackgroundEnrichmentSubscriber`); released
+> phlix-server tags through v1.2.3 never call it — on those hosts the
+> plugin installs, registers, passes its manifest check, then sits
+> unconsulted. `phlix_min_server_version` therefore stays at the value the
+> plugin functionally needs (1.2.0); raising it to the first
+> chain-carrying server tag is conditional on that tag being cut.
 
 When enabled, the plugin registers as a `MetadataSourceInterface` provider. When
 the Phlix metadata manager requests details for a media item:

@@ -29,13 +29,21 @@ use ReflectionProperty;
  * mirrored in the others in the same commit or the suite reddens.
  *
  * min_server_version justification, folded from [phlix-omdb-008] (S-omdb-18
- * evidence): the manifest pins phlix_min_server_version at 1.2.0 on purpose.
- * The plugin functionally needs only 1.2.x, and the host-side
- * SourceRateLimiter belt it leans on for cross-instance pacing lives only in
- * unreleased phlix-server code (measured 2026-12-01: v1.0.0 and v1.2.0-v1.2.3
- * all predate its addition). The pin may therefore be raised ONLY to the
- * first server tag that actually ships that belt; the literal pin below is
- * the tripwire (the release-section wording is banked for S-omdb-24).
+ * evidence) and the [phlix-omdb-003] released-tag census: the manifest pins
+ * phlix_min_server_version at 1.2.0 on purpose. The plugin functionally needs
+ * only 1.2.x, and everything it leans on upstream lives only in unreleased
+ * phlix-server code — neither the host-side SourceRateLimiter belt it wants
+ * for cross-instance pacing nor the 2026-07-21+ enrichment chain that
+ * actually consults it (PluginSourceConsultation / PluginMetadataEnricher /
+ * BackgroundEnrichmentSubscriber) is in any released tag through v1.2.3, so
+ * on every installed release the plugin registers and is never called. The
+ * census is dated by OmdbApi::MIN_SERVER_BELT_CENSUS_DATE and guarded for
+ * staleness by OmdbServerBeltCensusTest [phlix-omdb-047]; the README
+ * disclosure row states the same fact for operators. The pin may therefore be
+ * raised ONLY to the first server tag that actually ships the belt and the
+ * chain; the literal pin below is the tripwire (the raise itself is
+ * conditional and rides S-omdb-030; the release-section wording is banked for
+ * S-omdb-24).
  */
 final class OmdbManifestParityTest extends TestCase
 {
@@ -303,8 +311,12 @@ final class OmdbManifestParityTest extends TestCase
             $manifest['phlix_min_server_version'],
             'phlix_min_server_version moved. Per [phlix-omdb-008]/S-omdb-18 it may only be '
             . 'raised to the FIRST phlix-server tag that actually ships the SourceRateLimiter '
-            . 'belt (measured 2026-12-01: no released tag carries it); update the class '
-            . 'docblock justification and the S-omdb-24 release note in the same commit.'
+            . 'belt and the 2026-07-21+ enrichment chain (census dated '
+            . OmdbApi::MIN_SERVER_BELT_CENSUS_DATE
+            . ': no released tag through v1.2.3 carries either); update the class '
+            . 'docblock justification, the OmdbApi::MIN_SERVER_BELT_CENSUS_DATE census and '
+            . 'its README "(as of ...)" stamps, and the S-omdb-24 release note in the same '
+            . 'commit — the raise itself rides S-omdb-030.'
         );
     }
 
