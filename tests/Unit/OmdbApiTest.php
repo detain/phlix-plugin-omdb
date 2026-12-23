@@ -1246,6 +1246,75 @@ final class OmdbApiTest extends TestCase
     }
 
     /**
+     * [phlix-omdb-025] Live-wins collision law, pinned: the docblock says
+     * "Live entries win slot collisions" and the merge must match it. A
+     * same-key, different-body collision between the carried map and the
+     * fresh client's own cache keeps the LIVE body. (Today the one call
+     * site primes an empty client, so no collision exists — this pins the
+     * direction the documented law states, so a future warm-prime cannot
+     * silently resurrect the old carry-wins inversion.)
+     */
+    public function test_primeCarriedState_collision_keeps_the_live_entry(): void
+    {
+        $inert = static fn (string $url): array => ['Response' => 'True', 'Title' => 'Unused'];
+
+        // The discarded generation: one slot that collides (different body)
+        // and one the fresh client has never seen.
+        $old = new OmdbApi('key', true, 3600, null, $inert);
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+        $cache->setValue($old, [
+            'shared-key' => ['Response' => 'True', 'Title' => 'Carried body', '_cached_at' => 1.0],
+            'carried-only-key' => ['Response' => 'True', 'Title' => 'Carried only', '_cached_at' => 1.0],
+        ]);
+        $carry = $old->carryState();
+
+        // The fresh generation, primed with its own entry at the same key.
+        $live = new OmdbApi('key', true, 3600, null, $inert);
+        $cache->setValue($live, [
+            'shared-key' => ['Response' => 'True', 'Title' => 'Live body', '_cached_at' => 2.0],
+        ]);
+
+        $live->primeCarriedState($carry);
+
+        $entries = $cache->getValue($live);
+        if (!is_array($entries)) {
+            $this->fail('the cache seam must hold an array of entries');
+        }
+
+        $shared = $entries['shared-key'] ?? null;
+        $this->assertIsArray($shared);
+        $this->assertSame(
+            'Live body',
+            $shared['Title'] ?? null,
+            'live entries must win a same-key collision with the carried map'
+        );
+        $this->assertArrayHasKey('carried-only-key', $entries, 'non-colliding carried slots must still merge in');
+    }
+
+    /**
+     * [phlix-omdb-026] + [phlix-omdb-038] Seam-discipline tripwire: the
+     * carry pair is the rebuild hand-off's private contract — @internal
+     * with a provenance note naming its only caller — and primeCarriedState
+     * documents the point-in-time snapshot window (a late arm/admit on the
+     * orphaned old generation does not carry). Re-widening either docblock
+     * into unmarked public API reddens this.
+     */
+    public function test_carry_seam_is_internal_with_provenance_and_window_docs(): void
+    {
+        foreach (['carryState', 'primeCarriedState'] as $method) {
+            $doc = (new \ReflectionMethod(OmdbApi::class, $method))->getDocComment();
+            $this->assertIsString($doc, $method . ' must keep a docblock');
+            $this->assertStringContainsString('@internal', $doc, $method . ' is an internal seam, not public API');
+            $this->assertStringContainsString('OmdbPlugin::', $doc, $method . ' provenance must name its caller');
+        }
+
+        $doc = (new \ReflectionMethod(OmdbApi::class, 'primeCarriedState'))->getDocComment();
+        $this->assertIsString($doc);
+        $this->assertStringContainsString('point-in-time snapshot', $doc, 'the snapshot window must stay documented');
+    }
+
+    /**
      * Test that getByImdbId passes 'plot' => 'full' parameter.
      */
     public function test_get_by_imdb_id_requests_full_plot(): void

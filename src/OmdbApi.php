@@ -1826,6 +1826,14 @@ final class OmdbApi
      * only as the cooldown's ownership tag — cache slots are key-free by
      * [phlix-omdb-016], so they replay under a rotated key.
      *
+     * [phlix-omdb-026] Provenance: the ONLY caller of this seam is
+     * {@see OmdbPlugin::configure()} (grep-verified: plugin and tests only,
+     * no host wiring) — the rebuild hand-off's private contract, not public
+     * API. The payload bypasses the response-path admission law because
+     * every entry was admitted through it already; a foreign caller would
+     * hand primeCarriedState material that never passed that law.
+     *
+     * @internal
      * @return array{api_key: string, cache: array<string, array<string, mixed>>, cooldown_until: int}
      */
     public function carryState(): array
@@ -1847,11 +1855,32 @@ final class OmdbApi
      * the cooldown carries only when the key did not change. Live entries
      * win slot collisions; the count ceiling is re-applied to the merge.
      *
+     * [phlix-omdb-038] The carry is a point-in-time snapshot: {@see
+     * carryState()} freezes the old client's state at discard time, so a
+     * late arm or admit landing on the orphaned instance afterwards (an
+     * in-flight request dispatched before the settings write) does not
+     * carry. Bounded and rare — the cost is one re-dispatch against a
+     * now-throttled key or a missed replay hit, never corruption, since
+     * state objects are per-instance.
+     *
+     * [phlix-omdb-026] Provenance: the ONLY caller of this seam is
+     * {@see OmdbPlugin::ensureApi()} completing the hand-off started by
+     * {@see OmdbPlugin::configure()} (grep-verified: plugin and tests only,
+     * no host wiring) — the rebuild hand-off's private contract, not public
+     * API. The merge trusts its payload because carryState() is its only
+     * intended producer; a foreign caller would inject material that never
+     * passed the response-path admission law.
+     *
+     * @internal
      * @param array{api_key: string, cache: array<string, array<string, mixed>>, cooldown_until: int} $carry
      */
     public function primeCarriedState(array $carry): void
     {
-        $this->cache = $carry['cache'] + $this->cache;
+        // [phlix-omdb-025] Live-wins law, matching the docblock: PHP `+`
+        // keeps the LEFT operand's value on a key collision, so $this->cache
+        // goes first — the fresh client's own entries (however few at the
+        // one call site today) beat carried slots, never the reverse.
+        $this->cache = $this->cache + $carry['cache'];
         if (count($this->cache) > self::MAX_CACHE_ENTRIES) {
             /** @var array<string, array<string, mixed>> $sliced */
             $sliced = array_slice($this->cache, -self::MAX_CACHE_ENTRIES, null, true);
