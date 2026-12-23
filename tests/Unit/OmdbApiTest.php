@@ -829,11 +829,14 @@ final class OmdbApiTest extends TestCase
     }
 
     /**
-     * Test that search returns empty when API key is empty string.
-     * This exercises the early return path when ensureApi returns null
-     * because apiKey is empty string.
+     * The client layer does not gate an empty API key: OmdbApi dispatches
+     * with whatever key it was constructed with, so a search built on ''
+     * still returns the fetched rows. The empty-key guard is the plugin's
+     * contract — OmdbPlugin::ensureApi() returns null for both null and ''
+     * — and it is pinned as a negative by
+     * OmdbPluginTest::test_ensure_api_returns_null_when_api_key_is_empty_string.
      */
-    public function test_search_returns_empty_when_api_key_empty_string(): void
+    public function test_client_layer_does_not_gate_empty_key_its_the_plugin_contract(): void
     {
         $data = [
             'Response' => 'True',
@@ -841,12 +844,8 @@ final class OmdbApiTest extends TestCase
                 ['imdbID' => 'tt1375666', 'Title' => 'Inception', 'Year' => '2010', 'Type' => 'movie'],
             ],
         ];
-        // Create API with empty string apiKey - but wait, the constructor doesn't validate
-        // The empty string check is in ensureApi which is private on OmdbPlugin
-        // So we test this via the plugin instead
         $api = new OmdbApi('', true, 0, null, static fn(string $url): array => $data);
 
-        // Even with empty key, the API will try to use it - OmdbPlugin handles the validation
         $result = $api->search('Inception');
         $this->assertCount(1, $result);
     }
