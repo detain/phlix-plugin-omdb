@@ -39,9 +39,13 @@ use Psr\Log\NullLogger;
  *   stall is a ratified deviation, registered as Exception 10 ("OMDb plugin
  *   https lookups routed to blocking cURL") in the host's blocking-IO
  *   registry: phlix-server docs/dev/BLOCKING_IO_EXCEPTIONS.md
- * - Configurable rate limiting, response caching, and daily-limit cooldown
+ * - Fixed-interval pacing (0.25s — not a setting) with response caching and
+ *   daily/burst/auth cooldown families honouring Retry-After (see README for
+ *   arm conditions)
  * - TLS verification toggle (advanced escape hatch — see use_ssl_verification
- *   below: off means the query-string API key is capturable in transit)
+ *   below: off means the query-string API key is capturable in transit, and
+ *   it is also a transport switch — every verify-off dispatch reroutes to the
+ *   bounded blocking cURL arm on any event loop [S-omdb-010])
  * - onEnable is a cheap wire-only step: no network, no DB, never throws
  *
  * ## Configuration (plugin.json settings)
