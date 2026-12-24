@@ -4193,4 +4193,238 @@ final class OmdbApiTest extends TestCase
         $gap = $dispatched[1] - $dispatched[0];
         $this->assertGreaterThanOrEqual(0.24, $gap, 'the interleaved dispatch must wait out the reserved slot');
     }
+
+    // -------------------------------------------------------------------------
+    // [phlix-omdb-011] single-flight per cache key (S-omdb-008)
+    // -------------------------------------------------------------------------
+
+    /**
+     * [phlix-omdb-011] Drive a set of fibers round-robin to completion and
+     * return their results keyed in start order. A fiber that suspends —
+     * the scripted in-flight yield behind the transport seam, or a waiter
+     * tick through $timerSleep — is resumed on the next pass. The guard
+     * bounds the drive so a wedged single-flight spin reddens the test
+     * instead of hanging the suite.
+     *
+     * @param array<int, \Fiber<mixed, mixed, mixed, mixed>> $fibers
+     * @return array<int, mixed>
+     */
+    private function driveSingleFlightFibers(array $fibers): array
+    {
+        foreach ($fibers as $fiber) {
+            if ($fiber->isStarted() === false) {
+                $fiber->start();
+            }
+        }
+
+        $returns = [];
+        $guard = 0;
+        while (count($returns) < count($fibers)) {
+            foreach ($fibers as $i => $fiber) {
+                if (array_key_exists($i, $returns)) {
+                    continue;
+                }
+
+                if ($fiber->isTerminated()) {
+                    $returns[$i] = $fiber->getReturn();
+                    continue;
+                }
+
+                // A fiber that terminates DURING this resume is collected
+                // on the next outer pass — no second isTerminated() check
+                // here (the type state narrowed by the check above would
+                // make it look dead code to the analyzer).
+                $fiber->resume();
+            }
+
+            if (++$guard > 10000) {
+                $this->fail('fiber drive loop wedged — a single-flight waiter never woke');
+            }
+        }
+
+        return $returns;
+    }
+
+    /**
+     * [phlix-omdb-011] A concurrent-miss burst on ONE id dispatches
+     * upstream exactly once: the leader suspends inside the transport seam
+     * (the shape a real in-flight await produces), two sibling fibers
+     * enter behind it and must join the in-flight slot rather than burn
+     * quota on duplicates. The dispatch count is the evidence — assert 1,
+     * not 3 — and every joiner receives the leader's validated outcome.
+     * The registry slot retires with the publish.
+     */
+    public function test_concurrent_misses_on_one_id_dispatch_upstream_exactly_once(): void
+    {
+        $calls = 0;
+        $fetcher = static function (string $url) use (&$calls): array {
+            $calls++;
+            \Fiber::suspend(); // script the in-flight window
+
+            return ['Response' => 'True', 'Title' => 'Inception'];
+        };
+        $api = new OmdbApi('key', true, 0, null, $fetcher);
+
+        // Waiter ticks yield through the shared sleep seam, exactly as the
+        // cooperative Timer::sleep does on a v5 host.
+        $sleep = new \ReflectionProperty(OmdbApi::class, 'timerSleep');
+        $sleep->setAccessible(true);
+        $sleep->setValue($api, static function (float $seconds): void {
+            \Fiber::suspend();
+        });
+
+        $fibers = [];
+        for ($n = 0; $n < 3; $n++) {
+            $fibers[] = new \Fiber(static fn(): ?array => $api->getByImdbId('tt1375666'));
+        }
+
+        $returns = $this->driveSingleFlightFibers($fibers);
+
+        $this->assertSame(1, $calls, 'a concurrent-miss burst on one id must dispatch upstream exactly once');
+
+        $first = $returns[0];
+        if (!is_array($first)) {
+            $this->fail('the leader must return the validated envelope');
+        }
+        $this->assertSame('Inception', $first['Title']);
+        foreach ($returns as $joined) {
+            $this->assertSame($first, $joined, 'every joiner must receive the leader outcome verbatim');
+        }
+
+        $inflight = (new \ReflectionProperty(OmdbApi::class, 'inflight'))->getValue($api);
+        $this->assertIsArray($inflight);
+        $this->assertCount(0, $inflight, 'the single-flight slot must retire when the leader publishes');
+    }
+
+    /**
+     * [phlix-omdb-011] Distinct ids still fan out: single-flight is per
+     * key, so two concurrent misses on two ids produce two upstream
+     * dispatches — each id its own leader, each leader its own pacer slot.
+     */
+    public function test_concurrent_misses_on_distinct_ids_still_fan_out(): void
+    {
+        $calls = 0;
+        /** @var array<int, string> $seen */
+        $seen = [];
+        $fetcher = static function (string $url) use (&$calls, &$seen): array {
+            $calls++;
+            $seen[] = $url;
+            \Fiber::suspend(); // script the in-flight window
+
+            return ['Response' => 'True', 'Title' => 'Movie ' . $calls];
+        };
+        $api = new OmdbApi('key', true, 0, null, $fetcher);
+
+        $sleep = new \ReflectionProperty(OmdbApi::class, 'timerSleep');
+        $sleep->setAccessible(true);
+        $sleep->setValue($api, static function (float $seconds): void {
+            \Fiber::suspend();
+        });
+
+        $fibers = [
+            new \Fiber(static fn(): ?array => $api->getByImdbId('tt1375666')),
+            new \Fiber(static fn(): ?array => $api->getByImdbId('tt0111161')),
+        ];
+
+        $returns = $this->driveSingleFlightFibers($fibers);
+
+        $this->assertSame(2, $calls, 'distinct ids must each dispatch, not join one slot');
+        $this->assertCount(2, $seen);
+        $this->assertNotSame($seen[0], $seen[1], 'the two leaders must carry different query urls');
+
+        $first = $returns[0];
+        $second = $returns[1];
+        if (!is_array($first) || !is_array($second)) {
+            $this->fail('both leaders must return their validated envelopes');
+        }
+        $this->assertSame('Movie 1', $first['Title']);
+        $this->assertSame('Movie 2', $second['Title']);
+    }
+
+    /**
+     * [phlix-omdb-011] A REJECTED leader outcome is shared with joiners
+     * (they get null, one dispatch for the whole burst) but never occupies
+     * a memo slot, and the registry slot retires on the rejection too — a
+     * later call must be free to refetch, same [phlix-omdb-028] repaired-
+     * key law that outranks the quota saving.
+     */
+    public function test_single_flight_shares_a_rejected_outcome_and_retires_the_slot(): void
+    {
+        $calls = 0;
+        $fetcher = static function (string $url) use (&$calls): array {
+            $calls++;
+            \Fiber::suspend(); // script the in-flight window
+
+            return ['Response' => 'False'];
+        };
+        $api = new OmdbApi('key', true, 0, null, $fetcher);
+
+        $sleep = new \ReflectionProperty(OmdbApi::class, 'timerSleep');
+        $sleep->setAccessible(true);
+        $sleep->setValue($api, static function (float $seconds): void {
+            \Fiber::suspend();
+        });
+
+        $fibers = [];
+        for ($n = 0; $n < 2; $n++) {
+            $fibers[] = new \Fiber(static fn(): ?array => $api->getByImdbId('tt1375666'));
+        }
+
+        $returns = $this->driveSingleFlightFibers($fibers);
+
+        $this->assertSame(1, $calls, 'the rejection burst must still cost exactly one dispatch');
+        $this->assertNull($returns[0], 'a rejected leader answers itself with null');
+        $this->assertNull($returns[1], 'a joiner must receive the rejected outcome, not hang or refetch');
+
+        $inflight = (new \ReflectionProperty(OmdbApi::class, 'inflight'))->getValue($api);
+        $this->assertIsArray($inflight);
+        $this->assertCount(0, $inflight, 'a rejection must retire the slot, never strand a dead one');
+
+        $dedup = (new \ReflectionProperty(OmdbApi::class, 'dedup'))->getValue($api);
+        $this->assertIsArray($dedup);
+        $this->assertCount(0, $dedup, 'a rejected lookup must never occupy a memo slot');
+
+        // And the next call is free to refetch through the same registry.
+        $refetch = new \Fiber(static fn(): ?array => $api->getByImdbId('tt1375666'));
+        $this->driveSingleFlightFibers([$refetch]);
+        $this->assertSame(2, $calls, 'a rejection must not shield the next attempt');
+    }
+
+    /**
+     * [phlix-omdb-011] The join spin is bounded by the same wall as the
+     * transport wait: with a scripted leader that never publishes, the
+     * waiter must give up at the deadline and answer null instead of
+     * hanging. The fake wait clock advances with each neutralized tick, so
+     * the bound drains deterministically without an 11-second wall.
+     */
+    public function test_single_flight_waiter_gives_up_at_the_deadline(): void
+    {
+        $api = new OmdbApi('key', true, 0);
+
+        $handle = new \ArrayObject(['done' => false, 'data' => null]);
+        $inflight = new \ReflectionProperty(OmdbApi::class, 'inflight');
+        $inflight->setAccessible(true);
+        $inflight->setValue($api, ['tt1375666' => $handle]);
+
+        $now = 0.0;
+        $sleep = new \ReflectionProperty(OmdbApi::class, 'timerSleep');
+        $sleep->setAccessible(true);
+        $sleep->setValue($api, static function (float $seconds) use (&$now): void {
+            $now += $seconds;
+        });
+
+        $clock = new \ReflectionProperty(OmdbApi::class, 'waitClock');
+        $clock->setAccessible(true);
+        // A regular closure, not an arrow fn: the fake clock must read
+        // $now BY REFERENCE so each sleep tick actually advances it —
+        // `fn(): float => $now` binds by value and wedges the spin.
+        $clock->setValue($api, function () use (&$now): float {
+            return $now;
+        });
+
+        $result = $api->getByImdbId('tt1375666');
+
+        $this->assertNull($result, 'a waiter must not hang on a leader that never publishes');
+        $this->assertGreaterThanOrEqual(10.0, $now, 'the join must have burned the advertised wait bound');
+    }
 }

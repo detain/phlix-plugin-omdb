@@ -309,6 +309,22 @@ final class OmdbApi
     private array $dedup = [];
 
     /**
+     * [phlix-omdb-011] Per-key single-flight registry for getByImdbId():
+     * while a dispatch for an id is in flight, the id maps to the shared
+     * handle its leader publishes the outcome on — an ArrayObject of
+     * {done: bool, data: array<string, mixed>|null}. A slot exists ONLY
+     * while pending: the finally block in getByImdbId() sets data, flips
+     * done and retires the slot in one synchronous block, so an entry
+     * resident between awaits always means "a dispatch is in progress —
+     * join it, do not burn quota on a duplicate". Keyed by the id itself,
+     * canonicalized by the format gate, same law as the [phlix-omdb-028]
+     * memo.
+     *
+     * @var array<string, \ArrayObject<string, bool|array<string, mixed>|null>>
+     */
+    private array $inflight = [];
+
+    /**
      * Monotonic seconds reading ({@see clock()} — hrtime based, not a Unix
      * wall-clock timestamp): the pacer word, holding the EARLIEST instant
      * the next HTTP dispatch may leave this instance — the reserved slot
@@ -522,6 +538,10 @@ final class OmdbApi
     /**
      * Fetch full details for an IMDb ID.
      *
+     * [phlix-omdb-011] One upstream dispatch per id at a time: a call whose
+     * id already has a dispatch in flight joins it (awaits the shared
+     * outcome) instead of sending a duplicate request.
+     *
      * @param string $imdbId IMDb ID — must match `^tt\d{7,10}$` (e.g.,
      *                       "tt0120737"); non-conforming strings return
      *                       null without dispatching
@@ -554,35 +574,95 @@ final class OmdbApi
             }
         }
 
-        $params = ['i' => $imdbId, 'apikey' => $this->apiKey, 'plot' => 'full'];
-        $url = self::API_BASE . '/?' . http_build_query($params);
-
-        $data = $this->httpGetJson($url);
-        if ($data === null) {
-            return null;
+        // [phlix-omdb-011] Single-flight per cache key: a dispatch for this
+        // id already in flight answers this caller too. The joiner costs
+        // zero quota and zero pacer slots — N coroutines bursting one id
+        // elect exactly one leader dispatch. The registry slot exists ONLY
+        // while pending (the leader's finally block below publishes the
+        // outcome and retires the slot in one synchronous block), so a
+        // resident slot can never mislead a later caller into waiting on a
+        // finished or dead dispatch, and a REJECTED outcome is shared but
+        // never memoized — the [phlix-omdb-028] rejection law stands.
+        $handle = $this->inflight[$imdbId] ?? null;
+        if ($handle !== null) {
+            return $this->awaitInflight($handle);
         }
 
-        // [M-OMDB-07] Only a validated success envelope is a record: the
-        // Response member must literally be 'True' and Title must be a real
-        // non-empty string. Bodies missing Response entirely (or carrying
-        // junk) are rejected to null instead of leaking to the host resolver
-        // as metadata; the old gate only rejected the 'False' string.
-        if (($data['Response'] ?? '') !== 'True') {
-            return null;
+        /** @var \ArrayObject<string, bool|array<string, mixed>|null> $handle */
+        $handle = new \ArrayObject(['done' => false, 'data' => null]);
+        $this->inflight[$imdbId] = $handle;
+
+        /** @var array<string, mixed>|null $result */
+        $result = null;
+        try {
+            $params = ['i' => $imdbId, 'apikey' => $this->apiKey, 'plot' => 'full'];
+            $url = self::API_BASE . '/?' . http_build_query($params);
+
+            $data = $this->httpGetJson($url);
+            if ($data === null) {
+                return null;
+            }
+
+            // [M-OMDB-07] Only a validated success envelope is a record: the
+            // Response member must literally be 'True' and Title must be a real
+            // non-empty string. Bodies missing Response entirely (or carrying
+            // junk) are rejected to null instead of leaking to the host resolver
+            // as metadata; the old gate only rejected the 'False' string.
+            if (($data['Response'] ?? '') !== 'True') {
+                return null;
+            }
+
+            $title = $data['Title'] ?? null;
+            if (is_string($title) === false || $title === '') {
+                return null;
+            }
+
+            // [phlix-omdb-028] Validated success: memoize for the dedupe window
+            // (ttl=0 only — same gate as the read path above).
+            if ($this->cacheTtlSeconds === 0) {
+                $this->rememberDedup($imdbId, $data, $this->clock());
+            }
+
+            $result = $data;
+
+            return $result;
+        } finally {
+            // Publish-then-retire, no await between the writes: a joiner
+            // that observes done=true always observes the final data too,
+            // and a joiner that observes the slot after this block finds no
+            // registry entry at all. On a leader exception the published
+            // outcome is null (the joiner's answer to a dead dispatch),
+            // while the exception itself propagates only to the leader.
+            $handle['data'] = $result;
+            $handle['done'] = true;
+            unset($this->inflight[$imdbId]);
+        }
+    }
+
+    /**
+     * [phlix-omdb-011] Join an in-flight dispatch: spin on the shared
+     * handle through the {@see $timerSleep} seam — the same tick choke
+     * {@see waitForResponse()} yields on — until the leader's finally block
+     * publishes the outcome. Bounded by the same wall as the transport wait
+     * (HTTP_TIMEOUT_SEC + 1 s): a leader that never publishes (a wedged host
+     * seam) answers this caller with null instead of hanging it. The leader
+     * outcome is shared verbatim — success or rejection — and this path
+     * dispatches nothing.
+     *
+     * @param \ArrayObject<string, bool|array<string, mixed>|null> $handle
+     * @return array<string, mixed>|null
+     */
+    private function awaitInflight(\ArrayObject $handle): ?array
+    {
+        $deadline = ($this->waitClock)() + self::HTTP_TIMEOUT_SEC + 1.0;
+
+        while ($handle['done'] !== true && ($this->waitClock)() < $deadline) {
+            ($this->timerSleep)(0.01); // 10ms tick through the seam
         }
 
-        $title = $data['Title'] ?? null;
-        if (is_string($title) === false || $title === '') {
-            return null;
-        }
+        $data = $handle['data'];
 
-        // [phlix-omdb-028] Validated success: memoize for the dedupe window
-        // (ttl=0 only — same gate as the read path above).
-        if ($this->cacheTtlSeconds === 0) {
-            $this->rememberDedup($imdbId, $data, $this->clock());
-        }
-
-        return $data;
+        return is_array($data) ? $data : null;
     }
 
     /**
@@ -1803,6 +1883,13 @@ final class OmdbApi
      * single instance bursting itself, and the key cooldown
      * ({@see armEnvelopeCooldown()}) is the reactive backstop that catches
      * the overshoot this cannot prevent.
+     *
+     * [phlix-omdb-011] Window honesty for concurrent same-key misses: the
+     * single-flight registry sits AHEAD of this pacer in getByImdbId(), so
+     * N coroutines bursting one id elect one leader dispatch and cost ONE
+     * reserved slot here, not N. The floor therefore spaces per-key
+     * dispatch leaders, not per-caller requests; distinct ids still fan
+     * out and each takes its own reserved slot through this method.
      */
     private function enforceRateLimit(): void
     {
@@ -1853,7 +1940,10 @@ final class OmdbApi
      *
      * Also drops the [phlix-omdb-028] dedupe ledger: a disable (and every
      * carry-free reset) must leave zero response material resident, and the
-     * next read must be free to refetch.
+     * next read must be free to refetch. The [phlix-omdb-011] single-flight
+     * registry goes with it: a reset may not strand new callers behind an
+     * in-flight leader (joiners already spinning hold the handle by
+     * reference and still receive its outcome).
      *
      * @return void
      */
@@ -1861,6 +1951,7 @@ final class OmdbApi
     {
         $this->cache = [];
         $this->dedup = [];
+        $this->inflight = [];
     }
 
     /**
