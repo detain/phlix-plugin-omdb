@@ -2324,7 +2324,8 @@ final class OmdbApiTest extends TestCase
         $this->assertNull($api->getByImdbId('tt1375666'));
         $this->assertSame(1, $calls, 'the armed window suppresses the immediate retry');
 
-        $until->setValue($api, time() - 1);
+        // [S-omdb-006] Expiry rides the monotonic authority, not a wall rewrite.
+        $this->expireCooldownWindow($api);
 
         $recovered = $api->getByImdbId('tt1375666');
 
@@ -2470,9 +2471,10 @@ final class OmdbApiTest extends TestCase
         $this->assertNull($api->getByImdbId('tt1375666'));
         $this->assertTrue($api->isOverLimitCoolingDown());
 
-        $until = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
-        $until->setAccessible(true);
-        $until->setValue($api, time() - 1);
+        // [S-omdb-006] The rollover is modelled as elapsed monotonic time:
+        // the gate's release authority is the arm-time anchor, so the
+        // expiry seam stands in for the clock crossing it.
+        $this->expireCooldownWindow($api);
 
         $result = $api->getByImdbId('tt1375666');
 
@@ -2614,6 +2616,234 @@ final class OmdbApiTest extends TestCase
             substr_count($src, 'this->overLimitCooldownUntil ='),
             'armCooldown() and the carry merge are the only writers of the cooldown store'
         );
+        // [S-omdb-006, omdb-037] The monotonic side of the same window obeys
+        // the identical single-writer law: one anchor at each arm/merge.
+        $this->assertSame(
+            2,
+            substr_count($src, 'this->overLimitCooldownMonoUntil ='),
+            'armCooldown() and the carry merge are the only writers of the monotonic cooldown deadline'
+        );
+    }
+
+    /**
+     * [S-omdb-006, omdb-009] Arm-write discipline, shorten direction: a
+     * late-landing burst arm (the omdb-010 abandonment shape makes this
+     * reachable — a stale callback arming after a longer family armed) must
+     * never overwrite a live daily window. Arm daily to the next UTC
+     * midnight, then arm burst 300s: the store keeps the midnight target
+     * and the gate stays closed near midnight.
+     */
+    public function test_late_short_arm_never_shortens_a_live_daily_window(): void
+    {
+        $api = new OmdbApi('key', true, 0);
+
+        $arm = new \ReflectionMethod(OmdbApi::class, 'armCooldown');
+        $arm->setAccessible(true);
+        $store = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
+        $store->setAccessible(true);
+
+        $base = time();
+        $midnight = intdiv($base + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS;
+
+        // [omdb-046] discipline: the comparison only means "shorter" while
+        // the day has more than a burst window left in it.
+        if ($midnight - $base < 600) {
+            $this->markTestSkipped('within 10 minutes of the UTC rollover; the midnight arm is not the longer window');
+        }
+
+        $arm->invoke($api, $midnight, 'daily arm under test', 'https://www.omdbapi.com/?i=tt1&apikey=x');
+        $arm->invoke($api, time() + 300, 'late burst arm under test', 'https://www.omdbapi.com/?i=tt1&apikey=x');
+
+        $this->assertSame($midnight, $store->getValue($api), 'the max() merge keeps the longer midnight target');
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'the gate is still closed near midnight');
+    }
+
+    /**
+     * [S-omdb-006, omdb-009] The extend direction of the same law: a late
+     * LONG arm landing after a short one extends the window (max is a
+     * merge, not a clamp to the first writer), and the monotonic anchor
+     * re-anchors to the merged remaining.
+     */
+    public function test_late_long_arm_extends_the_live_window(): void
+    {
+        $api = new OmdbApi('key', true, 0);
+
+        $arm = new \ReflectionMethod(OmdbApi::class, 'armCooldown');
+        $arm->setAccessible(true);
+        $store = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
+        $store->setAccessible(true);
+        $mono = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownMonoUntil');
+        $mono->setAccessible(true);
+
+        $arm->invoke($api, time() + 300, 'short arm under test', 'https://www.omdbapi.com/?i=tt1&apikey=x');
+        $shortMono = $mono->getValue($api);
+        $this->assertIsFloat($shortMono);
+
+        $base = time();
+        $midnight = intdiv($base + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS;
+
+        // [omdb-046] discipline: the extend direction only holds while the
+        // midnight target is further out than the short arm already stored.
+        if ($midnight - $base < 600) {
+            $this->markTestSkipped('within 10 minutes of the UTC rollover; the midnight arm is not the longer window');
+        }
+
+        $arm->invoke($api, $midnight, 'long arm under test', 'https://www.omdbapi.com/?i=tt1&apikey=x');
+
+        $this->assertSame($midnight, $store->getValue($api), 'the longer arm wins the merge');
+        $mergedMono = $mono->getValue($api);
+        $this->assertIsFloat($mergedMono);
+        $this->assertGreaterThan(
+            $shortMono,
+            $mergedMono,
+            'the monotonic anchor re-anchors to the merged remaining'
+        );
+        $this->assertTrue($api->isOverLimitCoolingDown());
+    }
+
+    /**
+     * [S-omdb-006, omdb-037] NTP step forward (the early-release hole): the
+     * old gate compared the wall target against time(), so a step past the
+     * midnight target opened the gate while the announced window had not
+     * elapsed. The gate now reads the monotonic anchor only — a wall target
+     * pushed into the past (what a forward step does to that comparison)
+     * must NOT release it.
+     */
+    public function test_wall_clock_step_forward_cannot_early_release_the_gate(): void
+    {
+        $api = new OmdbApi('key', true, 0);
+
+        $clock = new \ReflectionProperty(OmdbApi::class, 'cooldownClock');
+        $clock->setAccessible(true);
+        $clock->setValue($api, static fn(): float => 1000.0);
+
+        $arm = new \ReflectionMethod(OmdbApi::class, 'armCooldown');
+        $arm->setAccessible(true);
+        $arm->invoke($api, time() + 3600, 'arm under test', 'https://www.omdbapi.com/?i=tt1&apikey=x');
+
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'the arm closes the gate');
+
+        $store = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
+        $store->setAccessible(true);
+        $store->setValue($api, time() - 10);
+
+        $this->assertTrue(
+            $api->isOverLimitCoolingDown(),
+            'a wall target left behind by an NTP step never opens the monotonic gate'
+        );
+    }
+
+    /**
+     * [S-omdb-006, omdb-037] NTP step backward (the over-extension hole):
+     * the old gate held a spent key shut when the wall stepped back, since
+     * the target looked further out than the announced window. Once the
+     * monotonic anchor has elapsed, the gate releases even while the wall
+     * target still lies far ahead.
+     */
+    public function test_announced_window_elapsing_releases_the_gate_despite_a_future_wall_target(): void
+    {
+        $api = new OmdbApi('key', true, 0);
+
+        $clock = new \ReflectionProperty(OmdbApi::class, 'cooldownClock');
+        $clock->setAccessible(true);
+        $now = 1000.0;
+        $clock->setValue($api, function () use (&$now): float {
+            return $now;
+        });
+
+        $arm = new \ReflectionMethod(OmdbApi::class, 'armCooldown');
+        $arm->setAccessible(true);
+        $arm->invoke($api, time() + 3600, 'arm under test', 'https://www.omdbapi.com/?i=tt1&apikey=x');
+
+        $store = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
+        $store->setAccessible(true);
+        $wall = $store->getValue($api);
+        $this->assertIsInt($wall);
+        $this->assertGreaterThan(time(), $wall, 'the wall target stays in the future');
+
+        $now += 3700.0;
+
+        $this->assertFalse(
+            $api->isOverLimitCoolingDown(),
+            'the elapsed monotonic window releases the gate — no over-extension'
+        );
+    }
+
+    /**
+     * [S-omdb-006, omdb-010] The late body is admitted, not dropped: after
+     * the wait deadline abandons the caller (null returned), a success
+     * callback landing later routes through the normal admission choke —
+     * the cache-only win. The caller still holds its null; the next lookup
+     * replays from cache instead of paying the same quota twice.
+     */
+    public function test_late_body_after_abandonment_lands_in_the_replay_cache(): void
+    {
+        $api = new OmdbApi('key', true, 86400);
+        $this->neutralizeRateLimitSleep($api);
+        $this->fakeDrainingWait($api);
+
+        $client = OmdbFakeHttpClient::deferring();
+        $this->injectClient($api, $client);
+
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
+
+        $this->assertNull($result, 'the abandoned caller still gets null');
+
+        $client->deliverSuccess('{"Response":"True","Title":"Inception"}');
+
+        $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
+        $cache->setAccessible(true);
+        /** @var array<string, array<string, mixed>> $entries */
+        $entries = $cache->getValue($api);
+        $this->assertCount(1, $entries, 'the late body was admitted to the replay cache');
+        $entry = reset($entries);
+        $this->assertSame('Inception', $entry['Title'] ?? null, 'the late body rode the normal admission law');
+    }
+
+    /**
+     * [S-omdb-006, omdb-010/009] Late arms still land: an over-limit
+     * envelope arriving after the caller was abandoned arms its family
+     * through the same admission choke (and the max() merge keeps it from
+     * shortening any longer live window).
+     */
+    public function test_late_over_limit_body_after_abandonment_arms_the_cooldown(): void
+    {
+        $api = new OmdbApi('key', true, 86400);
+        $this->neutralizeRateLimitSleep($api);
+        $this->fakeDrainingWait($api);
+
+        $client = OmdbFakeHttpClient::deferring();
+        $this->injectClient($api, $client);
+
+        $result = $this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666'));
+        $this->assertNull($result);
+        $this->assertFalse($api->isOverLimitCoolingDown(), 'nothing armed before the late body lands');
+
+        $client->deliverSuccess('{"Response":"False","Error":"API rate limit exceeded."}');
+
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'the late burst arm lands through the admission choke');
+    }
+
+    /**
+     * [S-omdb-006] The abandonment is marked on the shared state before the
+     * backstop answers, so the success closure can tell late from live —
+     * source tripwire for the flag pair (set at the backstop, read at the
+     * admission branch).
+     */
+    public function test_abandonment_flag_is_written_at_the_backstop_and_read_at_admission(): void
+    {
+        $src = self::readSource(__DIR__ . '/../../src/OmdbApi.php');
+
+        $this->assertMatchesRegularExpression(
+            '/\$state\[\'abandoned\'\] = true;/',
+            $src,
+            'the backstop marks the abandonment'
+        );
+        $this->assertMatchesRegularExpression(
+            '/if \(\$state\[\'abandoned\'\] === true\) \{/',
+            $src,
+            'the success closure routes late bodies through the admission branch'
+        );
     }
 
     /**
@@ -2626,6 +2856,21 @@ final class OmdbApiTest extends TestCase
         $sleep->setAccessible(true);
         $sleep->setValue($api, static function (float $seconds): void {
         });
+    }
+
+    /**
+     * [S-omdb-006, omdb-037] Expire the cooldown window the way the gate
+     * now measures it: substitute a cooldown clock far past the arm-time
+     * anchor. The wall store is deliberately left untouched — under the
+     * dual-clock law the monotonic side is the release authority, so an
+     * expiry test that only rewrote the wall target would no longer
+     * express "the announced window elapsed".
+     */
+    private function expireCooldownWindow(OmdbApi $api): void
+    {
+        $clock = new \ReflectionProperty(OmdbApi::class, 'cooldownClock');
+        $clock->setAccessible(true);
+        $clock->setValue($api, static fn(): float => 1e15);
     }
 
     /**
@@ -3678,7 +3923,8 @@ final class OmdbApiTest extends TestCase
         $until = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
         $until->setAccessible(true);
         $this->assertGreaterThan(time(), $until->getValue($api), 'the auth family armed its short window');
-        $until->setValue($api, time() - 1);
+        // [S-omdb-006] Expiry rides the monotonic authority, not a wall rewrite.
+        $this->expireCooldownWindow($api);
 
         $second = $api->getByImdbId('tt1375666');
         $this->assertIsArray($second);

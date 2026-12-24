@@ -71,6 +71,22 @@ final class OmdbFakeHttpClient extends Client
      */
     private bool $neverCompletes = false;
 
+    /**
+     * [S-omdb-006, omdb-010] Late-response fake: request() records the
+     * options and fires nothing; deliverSuccess() fires the recorded
+     * success callback when the test says the transport finally answered —
+     * after the caller has already abandoned at the wait deadline.
+     */
+    private bool $deferred = false;
+
+    /**
+     * The options of the deferred dispatch, kept so the callbacks can fire
+     * late exactly like a live loop would deliver them.
+     *
+     * @var array<string, mixed>|null
+     */
+    private ?array $deferredOptions = null;
+
     public function __construct(private readonly ?string $messageTemplate = null)
     {
     }
@@ -119,6 +135,34 @@ final class OmdbFakeHttpClient extends Client
     }
 
     /**
+     * [S-omdb-006, omdb-010] Late-response fake: dispatch is accepted and
+     * the options are kept, but no callback fires until the test calls
+     * {@see deliverSuccess()} — the shape of a response arriving after
+     * waitForResponse() abandoned the caller.
+     */
+    public static function deferring(): self
+    {
+        $fake = new self();
+        $fake->deferred = true;
+
+        return $fake;
+    }
+
+    /**
+     * [S-omdb-006, omdb-010] Fire the recorded success callback late, with
+     * this body/status — the abandoned-then-answered transport.
+     */
+    public function deliverSuccess(string $body, int $status = 200): void
+    {
+        $success = $this->deferredOptions['success'] ?? null;
+        if (is_callable($success) === false) {
+            throw new \LogicException('deliverSuccess() before a deferred request() recorded its options');
+        }
+
+        $success(new \Workerman\Http\Response($status, [], $body));
+    }
+
+    /**
      * @param string               $url
      * @param array<string, mixed> $options
      *
@@ -154,6 +198,16 @@ final class OmdbFakeHttpClient extends Client
         }
 
         if ($this->neverCompletes === true) {
+            return;
+        }
+
+        // [S-omdb-006, omdb-010] Deferring arm: keep the callbacks for a
+        // late deliverSuccess() and answer nothing now — the caller's wait
+        // spin runs out exactly as it does against neverCompletes(), and
+        // the response lands afterwards.
+        if ($this->deferred === true) {
+            $this->deferredOptions = $options;
+
             return;
         }
 

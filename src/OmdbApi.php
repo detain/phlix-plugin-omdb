@@ -43,8 +43,13 @@ use Workerman\Worker;
  * three envelope families and the transport-side throttle status — funnels
  * through the single helper {@see armCooldown()}, so the store and the
  * announcement shape can never drift between paths [S-omdb-02 convergence].
- * Further cache-miss lookups short-circuit while any window is active, so
- * one dead key cannot turn into a retry-storm against a wall.
+ * That helper MERGES with max() (a late-landing arm can never shorten a
+ * live window) and re-anchors a monotonic deadline captured at arm time;
+ * the gate reads the monotonic side, so an NTP step in either direction
+ * can neither early-release a spent key nor over-extend its suppression
+ * [S-omdb-006, omdb-009/010/037]. Further cache-miss lookups
+ * short-circuit while any window is active, so one dead key cannot turn
+ * into a retry-storm against a wall.
  * The cooldown is process-local by design — the plugin owns no cross-worker
  * store (persisting across restarts is a known follow-up). The intended
  * belt is the host-side `SourceRateLimiter` in phlix-server (which paces
@@ -405,9 +410,23 @@ final class OmdbApi
     /**
      * Unix (UTC) timestamp until which HTTP dispatch is suppressed after an
      * over-limit response; 0 when never armed. Process-local by design — see
-     * the class docblock's daily-limit posture.
+     * the class docblock's daily-limit posture. This is the stored calendar
+     * target (the daily family's arm is inherently UTC midnight); the gate's
+     * release decision rides the monotonic side below [S-omdb-006, omdb-037].
      */
     private int $overLimitCooldownUntil = 0;
+
+    /**
+     * [S-omdb-006, omdb-037] The same suppression window expressed in the
+     * monotonic ({@see clock()} — hrtime based) domain: the announced
+     * remaining captured at arm time, so an NTP step in either direction
+     * can neither early-release a spent key into a 429 storm nor
+     * over-extend the suppression past its announced window — hrtime is
+     * immune to wall-clock steps. Written ONLY by
+     * {@see anchorMonotonicDeadline()} (the arm/carry merge re-anchor);
+     * 0.0 when never armed. Only ever compared against clock() values.
+     */
+    private float $overLimitCooldownMonoUntil = 0.0;
 
     /**
      * [S-omdb-005] Consecutive transport failures since the last response
@@ -494,6 +513,20 @@ final class OmdbApi
     private \Closure $waitClock;
 
     /**
+     * [S-omdb-006, omdb-037] Monotonic-seconds seam behind the cooldown
+     * gate and its arm-time anchoring ({@see isOverLimitCoolingDown()},
+     * {@see armCooldown()}, {@see primeCarriedState()}). Defaults to the
+     * same hrtime source the response cache uses; tests substitute a
+     * fast-forwarding clock so both NTP-step directions (early release,
+     * over-extension) are assertable deterministically without waiting a
+     * real window out.
+     *
+     * @var \Closure(): float
+     * @internal Tests only.
+     */
+    private \Closure $cooldownClock;
+
+    /**
      * @param string $apiKey OMDb API key
      * @param bool $useSslVerification Whether to verify TLS certificates
      * @param int $cacheTtlSeconds Cache TTL in seconds (0 = disabled)
@@ -509,6 +542,7 @@ final class OmdbApi
     ) {
         $this->jsonFetcher = $jsonFetcher;
         $this->waitClock = fn(): float => $this->clock();
+        $this->cooldownClock = fn(): float => $this->clock();
         $this->curlTransport = function (string $url): array {
             return $this->performCurlRequest($url);
         };
@@ -922,8 +956,11 @@ final class OmdbApi
 
         // Cache hits above cost zero quota; misses during ANY cooldown window
         // (daily, burst, auth, transport throttle, or transport-failure) must
-        // not burn the key again before its window expires.
-        if ($this->overLimitCooldownUntil > time()) {
+        // not burn the key again before its window expires. [S-omdb-006,
+        // omdb-037] The gate rides the single predicate (monotonic authority,
+        // see {@see isOverLimitCoolingDown()}) instead of the old raw
+        // wall-clock comparison, so one comparison law governs every reader.
+        if ($this->isOverLimitCoolingDown() === true) {
             $this->logger?->info('OMDb request suppressed (key cooldown active)', [
                 'url' => $this->redactSecrets($url),
             ]);
@@ -962,7 +999,30 @@ final class OmdbApi
             return $this->admitResponse($response, $url, $cacheKey, $curlRawLength);
         }
 
-        $state = ['response' => null, 'error' => null, 'done' => false, 'raw_length' => null, 'reached' => false];
+        /**
+         * [S-omdb-006, omdb-010] `abandoned` is declared bool (not the
+         * literal's false) because the wait backstop in this same function
+         * flips it to true AFTER these closures are built — the callbacks
+         * read it through the by-reference capture, and the shape is the
+         * contract of that shared word.
+         *
+         * @var array{
+         *     response: array<string, mixed>|null,
+         *     error: \Throwable|null,
+         *     done: bool,
+         *     raw_length: int|null,
+         *     reached: bool,
+         *     abandoned: bool
+         * } $state
+         */
+        $state = [
+            'response' => null,
+            'error' => null,
+            'done' => false,
+            'raw_length' => null,
+            'reached' => false,
+            'abandoned' => false,
+        ];
         $client = $this->getHttpClient();
 
         $client->request($url, [
@@ -975,7 +1035,7 @@ final class OmdbApi
             // since [S-omdb-02]: FOLLOWLOCATION=false plus its own 3xx
             // status refusal).
             'allow_redirects' => ['max' => 0],
-            'success' => function (Response $response) use (&$state, $url): void {
+            'success' => function (Response $response) use (&$state, $url, $cacheKey): void {
                 $status = $response->getStatusCode();
                 // [S-omdb-005] A response arrived — ANY status proves the
                 // route is alive, so the consecutive-failure run breaks here.
@@ -1060,6 +1120,25 @@ final class OmdbApi
                     }
 
                     /** @var array<string, mixed> $decoded */
+                    if ($state['abandoned'] === true) {
+                        // [S-omdb-006, omdb-010] Late body: the caller was
+                        // already abandoned at the wait deadline and holds a
+                        // null, so this answer must not be dropped — route it
+                        // through the normal admission choke instead of the
+                        // now-unread $state. A cacheable envelope lands in
+                        // the replay cache (the cache-only win: the host's
+                        // next lookup costs zero quota rather than paying the
+                        // same request twice), and an over-limit envelope
+                        // arms its cooldown family — late arms still land,
+                        // and the max() merge [omdb-009] keeps them from
+                        // shortening any longer live window. Nothing awaits
+                        // $state any more, so done=true here is bookkeeping.
+                        $this->admitResponse($decoded, $url, $cacheKey, strlen($contents));
+                        $state['done'] = true;
+
+                        return;
+                    }
+
                     $state['response'] = $decoded;
                 }
                 $state['done'] = true;
@@ -1077,6 +1156,14 @@ final class OmdbApi
         // output. A stalled transport must announce itself like every other
         // one does — URL redacted at the sink, same as the error arm below.
         if ($state['done'] === false) {
+            // [S-omdb-006, omdb-010] Mark the abandonment BEFORE any later
+            // work in this branch: the callbacks stay bound to this $state
+            // by reference, and the transport keeps running — a response
+            // may still arrive on a caller that has already been answered
+            // null. The flag is what lets the success closure tell "late"
+            // from "live" when it finally fires.
+            $state['abandoned'] = true;
+
             $this->logger?->warning('OMDb request timed out: the HTTP transport never responded, '
                 . 'so the lookup returned no result; '
                 . 'check outbound network access to omdbapi.com', [
@@ -1415,10 +1502,21 @@ final class OmdbApi
      * transport-side throttle status via {@see armThrottleCooldown()} and
      * the consecutive-transport-failure arm via
      * {@see noteTransportFailure()} —
-     * stores through exactly this assignment and announces through exactly
+     * stores through exactly this max() merge and announces through exactly
      * this sink, so the state lives on one property and no arming path is
      * ever silent (redacted URL, UTC instant, and duration always ride the
      * warning).
+     *
+     * [S-omdb-006, omdb-009] Write discipline: the store merges
+     * max(existing, new) — a late-landing arm (the omdb-010 abandonment
+     * path makes that shape reachable: a stale backstop-side arm arriving
+     * after a longer family armed) must never shorten a live window. The
+     * reset rules are unchanged: the window still expires on its own at
+     * the rollover, and clearCache() never touched this store.
+     *
+     * [S-omdb-006, omdb-037] The merge also re-anchors the monotonic
+     * deadline from the MERGED remaining, so the gate's clock domain
+     * (hrtime — immune to NTP steps) tracks exactly what was announced.
      *
      * @param string $message      Family-specific distinguishable warning
      * @param string $url          Request URL, redacted at the sink
@@ -1426,12 +1524,18 @@ final class OmdbApi
      */
     private function armCooldown(int $until, string $message, string $url, array $context = []): void
     {
-        $this->overLimitCooldownUntil = $until;
+        $this->overLimitCooldownUntil = max($this->overLimitCooldownUntil, $until);
+
+        $remaining = $this->overLimitCooldownUntil - $this->utcNow();
+        $this->overLimitCooldownMonoUntil = max(
+            $this->overLimitCooldownMonoUntil,
+            ($this->cooldownClock)() + max(0, $remaining)
+        );
 
         $this->logger?->warning($message, $context + [
             'url' => $this->redactSecrets($url),
-            'cooldown_until_utc' => gmdate('Y-m-d H:i:s', $until),
-            'cooldown_seconds' => $until - $this->utcNow(),
+            'cooldown_until_utc' => gmdate('Y-m-d H:i:s', $this->overLimitCooldownUntil),
+            'cooldown_seconds' => $remaining,
         ]);
     }
 
@@ -1636,10 +1740,19 @@ final class OmdbApi
      * Whether a key cooldown (daily, burst, auth, transport throttle, or
      * transport-failure — all armed through {@see armCooldown()}) is
      * currently suppressing dispatch.
+     *
+     * [S-omdb-006, omdb-037] The authority is the monotonic deadline
+     * captured at arm time, not the wall comparison the gate used to run:
+     * the midnight wall target is KEPT (it is the calendar announcement and
+     * the arm's meaning), but comparing it against time() let an NTP step
+     * forward release a spent key into a 429 storm and a step backward
+     * strand it past its announced window. hrtime moves with real elapsed
+     * time only, so neither step can open the gate early nor hold it shut
+     * past the remaining that was announced at the arm.
      */
     public function isOverLimitCoolingDown(): bool
     {
-        return $this->overLimitCooldownUntil > $this->utcNow();
+        return $this->overLimitCooldownMonoUntil > ($this->cooldownClock)();
     }
 
     /**
@@ -2364,6 +2477,15 @@ final class OmdbApi
 
         if ($carry['api_key'] === $this->apiKey) {
             $this->overLimitCooldownUntil = max($this->overLimitCooldownUntil, $carry['cooldown_until']);
+
+            // [S-omdb-006, omdb-037] Re-anchor the monotonic gate from the
+            // merged calendar target: the hand-off is same-process, so the
+            // wall remaining is the true remaining, and the fresh
+            // instance's gate must read the same domain every arm anchors.
+            $this->overLimitCooldownMonoUntil = max(
+                $this->overLimitCooldownMonoUntil,
+                ($this->cooldownClock)() + max(0, $this->overLimitCooldownUntil - $this->utcNow())
+            );
         }
     }
 }
