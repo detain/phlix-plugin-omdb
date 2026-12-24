@@ -284,7 +284,11 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
      * {@see ensureApi()} when a key is already present. ensureApi() is not a
      * connect step: constructing OmdbApi performs no I/O, and the first
      * request happens only when a method on the client is invoked. Reads run
-     * through the same idempotent ensureApi() call.
+     * through the same idempotent ensureApi() call. When this step BUILDS
+     * the transport (a cold boot), it also pre-arms the daily-family
+     * cold-start grace on it [S-omdb-028, omdb-042] — state-only, still no
+     * I/O. An injected or already-live client is left alone: the grace
+     * belongs to the process that has no prior run state.
      *
      * @param ContainerInterface $container Host PSR-11 container
      * @return void
@@ -317,7 +321,20 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
 
         // Wire-only: construct the transport if a key is already present.
         // This performs NO network I/O — the OmdbApi constructor is inert.
-        $this->ensureApi();
+        // [S-omdb-028, omdb-042] When this call BUILDS a transport (a cold
+        // boot with a key), the fresh client carries no prior run state, so
+        // it pre-arms the daily-family cold-start grace: a deploy that
+        // erased an armed window no longer opens a request-by-request
+        // re-burst against a spent key. Identity, not the apiSelfBuilt flag,
+        // is the discriminator: an injected or already-live client is the
+        // SAME object ensureApi() returns, and the grace belongs only to a
+        // transport this enable step just constructed.
+        $preExisting = $this->api;
+        $api = $this->ensureApi();
+
+        if ($api !== null && $api !== $preExisting) {
+            $api->armColdStartGrace();
+        }
     }
 
     /**

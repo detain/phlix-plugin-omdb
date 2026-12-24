@@ -2257,6 +2257,107 @@ final class OmdbApiTest extends TestCase
     }
 
     /**
+     * [S-omdb-028, omdb-042] Cold start with no prior run state pre-arms the
+     * daily family for a short bounded grace: the first post-boot lookups are
+     * suppressed (zero dispatches, so a spent key cannot be rediscovered
+     * request by request), the arm announces through the single sink with the
+     * established "not the day reset" wording, and the window is the bounded
+     * grace — never the midnight arm.
+     */
+    public function test_cold_start_grace_prearms_the_daily_family_without_dispatch(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $calls = 0;
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger, static function (string $url) use (&$calls): array {
+            $calls++;
+
+            return ['Response' => 'True', 'Title' => 'Never Served'];
+        });
+
+        $api->armColdStartGrace();
+
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'the grace must close the gate');
+        $this->assertNull($api->getByImdbId('tt1375666'));
+        $this->assertSame([], $api->search('Inception'));
+        $this->assertSame(0, $calls, 'the grace window must burn zero quota');
+
+        // One warning from the arm, then one info line per suppressed
+        // lookup — the gate announces every refusal it makes.
+        $this->assertCount(3, $logger->records);
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame(\Psr\Log\LogLevel::WARNING, $level);
+        $this->assertStringContainsString('cold start', $message);
+        $this->assertStringContainsString('not the day reset', $message);
+        $this->assertGreaterThan(0, $context['cooldown_seconds']);
+        $this->assertLessThanOrEqual(60, $context['cooldown_seconds'], 'the grace is bounded, not the day');
+        $this->assertStringNotContainsString(self::CANARY_KEY, (string) json_encode($context));
+    }
+
+    /**
+     * [S-omdb-028, omdb-042] The grace is bounded: once its monotonic window
+     * elapses the gate releases, the first real dispatch carries the
+     * evidence, and a throttle answer re-arms the TRUE day reset through the
+     * ordinary family machinery. Expired evidence releases the gate again —
+     * the pre-arm strands a healthy key for one minute, not a day.
+     */
+    public function test_cold_start_grace_expires_and_first_evidence_arms_the_real_window(): void
+    {
+        $mono = 1000.0;
+        $api = new OmdbApi('key', true, 0, null, static fn (string $url): array => [
+            'Response' => 'False',
+            'Error' => 'API key is over its daily limit.',
+        ]);
+
+        $clock = new \ReflectionProperty(OmdbApi::class, 'cooldownClock');
+        $clock->setAccessible(true);
+        $clock->setValue($api, static function () use (&$mono): float {
+            return $mono;
+        });
+
+        $api->armColdStartGrace();
+        $this->assertTrue($api->isOverLimitCoolingDown());
+
+        $mono += 61.0;
+        $this->assertFalse($api->isOverLimitCoolingDown(), 'the bounded grace must expire on its own');
+
+        // First real dispatch: the spent key answers with the daily envelope
+        // and the ordinary machinery arms the day reset.
+        $this->assertNull($api->getByImdbId('tt1375666'));
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'the 429-class evidence re-arms');
+
+        $store = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
+        $store->setAccessible(true);
+        $wall = $store->getValue($api);
+        $this->assertIsInt($wall);
+        $this->assertGreaterThan(time() + 60, $wall, 'the evidence arm is the day window, not the grace');
+
+        $mono += 86_401.0;
+        $this->assertFalse($api->isOverLimitCoolingDown(), 'the day window releases at its rollover');
+    }
+
+    /**
+     * [S-omdb-028, omdb-042] The grace funnels through the single arm helper,
+     * so the [S-omdb-006] max() merge law holds against it: a live window
+     * (e.g. one carried by primeCarriedState) is never shortened by a
+     * cold-start pre-arm.
+     */
+    public function test_cold_start_grace_never_shortens_a_live_window(): void
+    {
+        $api = new OmdbApi('key', true, 0);
+
+        $arm = new \ReflectionMethod(OmdbApi::class, 'armCooldown');
+        $arm->setAccessible(true);
+        $longUntil = time() + 3600;
+        $arm->invoke($api, $longUntil, 'arm under test', 'https://www.omdbapi.com/?i=tt1&apikey=x');
+
+        $api->armColdStartGrace();
+
+        $store = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
+        $store->setAccessible(true);
+        $this->assertSame($longUntil, $store->getValue($api), 'the grace merge keeps the longer live window');
+    }
+
+    /**
      * [M-OMDB-11 r2] A bad-key envelope is key-state failure wearing a
      * URL-shaped payload: cached at the success TTL it replays the 401 lie
      * for a full day and shadows the repaired key (review omdb__secaudit

@@ -51,7 +51,12 @@ use Workerman\Worker;
  * short-circuit while any window is active, so one dead key cannot turn
  * into a retry-storm against a wall.
  * The cooldown is process-local by design — the plugin owns no cross-worker
- * store (persisting across restarts is a known follow-up). The intended
+ * store. The known follow-up is now SCOPED [omdb-042]: persistence would
+ * carry BOTH halves of that state — the warm response cache and the armed
+ * cooldown windows — across a restart. Until it lands, a cold process
+ * pre-arms the daily family for one bounded grace window
+ * ({@see armColdStartGrace()}, handed once by {@see OmdbPlugin::onEnable()})
+ * so a restart cannot rediscover a spent key request by request. The intended
  * belt is the host-side `SourceRateLimiter` in phlix-server (which paces
  * omdb dispatch at ~90s), but NO released phlix-server tag carries it as of
  * the census date {@see self::MIN_SERVER_BELT_CENSUS_DATE} (measured
@@ -291,6 +296,18 @@ final class OmdbApi
      * healing inside the minute is not penalised past its healing.
      */
     private const TRANSPORT_FAILURE_COOLDOWN_SEC = 60;
+
+    /**
+     * [S-omdb-028, omdb-042] Length of the cold-start grace window armed by
+     * {@see armColdStartGrace()}. The cooldown store is process-local, so a
+     * deploy erases any armed window and the boot burst rediscovers a spent
+     * key request by request. One minute bounds that rediscovery at the cost
+     * of one short delay for a healthy key — the same bounded-window idiom
+     * as {@see TRANSPORT_FAILURE_COOLDOWN_SEC}: long enough to cover the
+     * burst in which the first evidence could not otherwise arrive, short
+     * enough that a live key is barely penalised.
+     */
+    private const COLD_START_GRACE_SEC = 60;
 
     /**
      * Lower-cased substrings of the envelope Error field that mean "this
@@ -1679,6 +1696,32 @@ final class OmdbApi
             'OMDb transport unreachable (' . self::TRANSPORT_FAILURE_THRESHOLD
                 . ' consecutive connect/TLS/DNS failures); short bounded cooldown armed',
             $url,
+        );
+    }
+
+    /**
+     * [S-omdb-028, omdb-042] Cold-start grace: with no prior run info, a
+     * fresh process pre-arms the daily family for {@see COLD_START_GRACE_SEC}
+     * instead of rediscovering a possibly-spent key request by request — the
+     * restart half of the scoped follow-up named in the class docblock. The
+     * arm funnels through the single helper [S-omdb-02 convergence], so the
+     * max() merge law holds: a carried live window is never shortened and
+     * the announcement is never silent. When the grace expires the first
+     * real dispatch carries the evidence: a throttle answer arms the true
+     * day reset through the ordinary family machinery, a success proves the
+     * key live and nothing further is suppressed.
+     *
+     * The only caller is {@see OmdbPlugin::onEnable()}, on the transport
+     * that step builds — an injected client is its caller's property and a
+     * warm transport was graced (or armed) before.
+     */
+    public function armColdStartGrace(): void
+    {
+        $this->armCooldown(
+            $this->utcNow() + self::COLD_START_GRACE_SEC,
+            'OMDb cold start without prior run state; daily family pre-armed '
+                . 'for a short bounded grace window, not the day reset',
+            self::API_BASE . '/?cold_start=grace',
         );
     }
 

@@ -185,6 +185,46 @@ final class OmdbPluginTest extends TestCase
         $this->assertSame(0, $calls, 'onEnable must perform zero HTTP requests');
     }
 
+    /**
+     * [S-omdb-028, omdb-042] A cold boot (onEnable builds the transport)
+     * pre-arms the daily-family grace on the client it just constructed:
+     * state-only, the zero-HTTP law above stays green, and the first lookup
+     * through the plugin is suppressed instead of burning a possibly-spent
+     * key.
+     */
+    public function test_onEnable_arms_cold_start_grace_on_the_built_transport(): void
+    {
+        $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'key'));
+
+        $plugin->onEnable($this->makeContainer());
+
+        $api = $this->apiOf($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $api);
+        $this->assertTrue(
+            $api->isOverLimitCoolingDown(),
+            'the transport built by a cold onEnable must carry the grace arm',
+        );
+    }
+
+    /**
+     * [S-omdb-028, omdb-042] The grace belongs to a transport this enable
+     * step built. A caller-injected client is its caller's property — it may
+     * already be warm or already armed — and onEnable must not pre-arm it.
+     */
+    public function test_onEnable_does_not_grace_an_injected_client(): void
+    {
+        $api = new OmdbApi('key', true, 0);
+        $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'key'), null, $api);
+
+        $plugin->onEnable($this->makeContainer());
+
+        $this->assertSame($api, $this->apiOf($plugin));
+        $this->assertFalse(
+            $api->isOverLimitCoolingDown(),
+            'an injected transport must not be armed by the enable step',
+        );
+    }
+
     // -------------------------------------------------------------------------
     // getDetails is a PURE READ with enum-safe rating sources (F2 gap-fill).
     // -------------------------------------------------------------------------
@@ -936,13 +976,22 @@ final class OmdbPluginTest extends TestCase
         $plugin->onEnable($this->makeContainer($logger));
 
         // [OMB-15] The container's logger is the one the plugin now holds,
-        // and onEnable's own wire step already logs through it.
+        // and onEnable's own wire step already logs through it. [S-omdb-028]
+        // The cold-boot build also pre-arms the grace, whose announcement is
+        // the second record — the TLS warning keeps its first position.
         $this->assertSame($logger, (new \ReflectionProperty(OmdbPlugin::class, 'logger'))->getValue($plugin));
         $this->assertSame(
-            [[\Psr\Log\LogLevel::WARNING, OmdbPlugin::TLS_VERIFICATION_DISABLED_WARNING, []]],
-            $logger->records,
+            \Psr\Log\LogLevel::WARNING,
+            $logger->records[0][0] ?? null,
+        );
+        $this->assertSame(
+            OmdbPlugin::TLS_VERIFICATION_DISABLED_WARNING,
+            $logger->records[0][1] ?? null,
             'the TLS opt-out warning must reach the container-resolved logger',
         );
+        $this->assertSame([], $logger->records[0][2] ?? null);
+        $this->assertCount(2, $logger->records, 'the TLS warning is followed by the cold-start grace arm');
+        $this->assertStringContainsString('cold start', (string) $logger->records[1][1]);
     }
 
     /**
@@ -1904,7 +1953,9 @@ final class OmdbPluginTest extends TestCase
 
         $plugin->onEnable($this->makeContainer($containerLogger));
 
-        $this->assertCount(1, $containerLogger->records);
+        // [S-omdb-028] The cold-boot transport build adds the grace arm as a
+        // second record; the replayed drift warning keeps the first position.
+        $this->assertCount(2, $containerLogger->records);
         [$level, $message, $context] = $containerLogger->records[0];
         $this->assertSame(\Psr\Log\LogLevel::WARNING, $level);
         $this->assertSame('OMDb ignored settings with the wrong value type and used the defaults instead; correct these settings in the OMDb plugin configuration', $message);
@@ -1912,10 +1963,12 @@ final class OmdbPluginTest extends TestCase
         $this->assertStringNotContainsString('not-a-number', serialize($containerLogger->records));
 
         // The latch is consumed by the replay: onEnable is one-shot and a
-        // re-run must never double-report the same drift.
+        // re-run must never double-report the same drift. The grace must not
+        // double-fire either: the transport is already live, so onEnable's
+        // second pass builds nothing and adds nothing.
         $this->assertNull($latch->getValue($plugin), 'the replay must clear the latch');
         $plugin->onEnable($this->makeContainer($containerLogger));
-        $this->assertCount(1, $containerLogger->records, 'a consumed latch must not replay twice');
+        $this->assertCount(2, $containerLogger->records, 'a consumed latch must not replay twice, and a warm transport must not re-grace');
     }
 
     /**
@@ -1938,9 +1991,13 @@ final class OmdbPluginTest extends TestCase
 
         $plugin->onEnable($this->makeContainer($containerLogger));
 
-        // TLS verification stays on, so onEnable's own wire step is silent
-        // too: a cleared latch must produce no records at all.
-        $this->assertSame([], $containerLogger->records);
+        // TLS verification stays on, so onEnable's own wire step stays silent
+        // about posture: a cleared latch must produce no drift record at all.
+        // [S-omdb-028] The only record is the cold-boot grace arm — the
+        // transport build's quota guard, not a settings report.
+        $this->assertCount(1, $containerLogger->records);
+        $this->assertStringContainsString('cold start', (string) $containerLogger->records[0][1]);
+        $this->assertStringNotContainsString('wrong value type', serialize($containerLogger->records));
     }
 
     /**
@@ -1963,7 +2020,11 @@ final class OmdbPluginTest extends TestCase
 
         $plugin->onEnable($this->makeContainer(new OmdbCapturingLogger()));
 
-        $this->assertCount(1, $logger->records, 'onEnable must not replay an already-delivered warning');
+        // [S-omdb-028] The cold-boot build adds the grace arm as a second
+        // record; what must NOT appear is a second drift warning.
+        $this->assertCount(2, $logger->records, 'onEnable must not replay an already-delivered warning');
+        $this->assertStringNotContainsString('wrong value type', (string) $logger->records[1][1]);
+        $this->assertStringContainsString('cold start', (string) $logger->records[1][1]);
     }
 
     // -------------------------------------------------------------------------
