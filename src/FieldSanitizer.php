@@ -18,8 +18,9 @@ namespace Phlix\Plugins\Metadata\Omdb;
  * boundary (OmdbApi) and the getDetails() map (OmdbPlugin) share ONE choke
  * instead of two drifting copies: the detail path sanitized every field
  * while the search path handed hostile JSON straight to the host. This is
- * the "shared sanitize choke" S-omdb-027 widens next — it edits the pattern
- * HERE and both consumers move together. That is the point of the trait.
+ * the "shared sanitize choke" S-omdb-027 widened — the Unicode format-
+ * control pass landed HERE and both consumers moved together. That is the
+ * point of the trait.
  */
 trait FieldSanitizer
 {
@@ -43,8 +44,32 @@ trait FieldSanitizer
      * valid UTF-8 and \xC2[\x80-\x9F] matches only whole C1 characters — so
      * the pass is byte-level safe and tolerates already-malformed input
      * without corrupting it further.
+     *
+     * [S-omdb-027, omdb-032] The invisible Unicode format controls (Cf)
+     * are a code-point-level concern and live in the sibling
+     * UNICODE_CONTROL_PATTERN; stripControlBytes() runs both passes.
      */
     private const CONTROL_BYTE_PATTERN = '/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]|\xC2[\x80-\x9F]/';
+
+    /**
+     * [S-omdb-027, omdb-032] Unicode format controls (Cf) the choke strips
+     * on top of the byte classes above: zero-width characters and
+     * directional marks (U+200B-U+200F), bidi embeds and overrides — the
+     * LRO/RLO pair that flips a whole run's direction (U+202A-U+202E) —
+     * the word joiner and invisible math separators (U+2060-U+2064), the
+     * bidi isolates and deprecated formatting controls (U+2066-U+206F)
+     * and the byte-order mark (U+FEFF). These render invisibly: a
+     * byte-level filter like CONTROL_BYTE_PATTERN cannot reach them, and
+     * smuggled into a title or plot they re-order or blank host UI text
+     * without showing a reviewer anything wrong. The pass is code-point
+     * level (u flag) and deliberately narrow — U+2065 (the unassigned gap
+     * between the two separator ranges) and every legitimate non-ASCII
+     * character (CJK, accented Latin, RTL letters, U+200A space,
+     * U+2028/U+2029 separators) survive untouched.
+     */
+    private const UNICODE_CONTROL_PATTERN =
+        '/[\x{200B}-\x{200F}\x{202A}-\x{202E}'
+        . '\x{2060}-\x{2064}\x{2066}-\x{206F}\x{FEFF}]/u';
 
     /**
      * Sanitize one OMDb text field for emission.
@@ -61,9 +86,11 @@ trait FieldSanitizer
      * passes through byte-identical, untrimmed.
      *
      * [phlix-omdb-011] Before the sentinel gate, every value is stripped of
-     * C0/C1 control bytes and DEL (tab/newline/carriage-return kept — see
-     * CONTROL_BYTE_PATTERN), so a smuggled control cannot shield an 'N/A'
-     * from the gate and escape sequences never reach persistence or a UI.
+     * C0/C1 control bytes, DEL (tab/newline/carriage-return kept — see
+     * CONTROL_BYTE_PATTERN) and the Unicode format controls Cf
+     * ([S-omdb-027] see UNICODE_CONTROL_PATTERN), so a smuggled control
+     * cannot shield an 'N/A' from the gate and escape sequences never
+     * reach persistence or a UI.
      * After the gate the result is byte-capped at MAX_FIELD_BYTES; a cap
      * landing inside a multi-byte character drops the dangling fragment so
      * the emitted string is never broken UTF-8 (the host json_encodes it).
@@ -125,15 +152,27 @@ trait FieldSanitizer
     }
 
     /**
-     * [phlix-omdb-011] Strip the control-byte classes from one string.
-     * Returns null on PCRE engine failure — a value that cannot be
-     * sanitized is exactly the junk the choke exists to stop.
+     * [phlix-omdb-011] Strip the control classes from one string: the
+     * byte-level C0/C1/DEL pass first, then the [S-omdb-027] Unicode
+     * format-control (Cf) pass. Returns null when the byte pass fails —
+     * a value that cannot be sanitized is exactly the junk the choke
+     * exists to stop. The Cf pass is code-point level (u flag) and fails
+     * on subjects that are not valid UTF-8; there the byte-stripped value
+     * is kept unchanged, so malformed input stays exactly as tolerated
+     * before this step widened the choke, never newly rejected. Values
+     * json_decode admits (every wire payload) are valid UTF-8, where the
+     * Cf pass always runs.
      */
     private static function stripControlBytes(string $value): ?string
     {
         $stripped = preg_replace(self::CONTROL_BYTE_PATTERN, '', $value);
+        if (!is_string($stripped)) {
+            return null;
+        }
 
-        return is_string($stripped) ? $stripped : null;
+        $deformatted = preg_replace(self::UNICODE_CONTROL_PATTERN, '', $stripped);
+
+        return is_string($deformatted) ? $deformatted : $stripped;
     }
 
     /**

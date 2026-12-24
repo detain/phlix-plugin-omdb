@@ -1585,6 +1585,142 @@ final class OmdbPluginTest extends TestCase
     }
 
     /**
+     * [S-omdb-027, omdb-032] Consequence: the choke widens from C0/C1/DEL
+     * bytes to the Unicode format controls (Cf) — the invisible characters
+     * a byte-level filter cannot reach. Per-class dataset: every named class
+     * (zero-width marks, bidi embeds/overrides, word joiner and invisible
+     * separators, bidi isolates, BOM) is stripped from an emitted field.
+     */
+    public function test_text_field_strips_unicode_format_controls_per_class(): void
+    {
+        $controls = [
+            'ZWSP U+200B' => "\u{200B}",
+            'ZWNJ U+200C' => "\u{200C}",
+            'ZWJ U+200D' => "\u{200D}",
+            'LRM U+200E' => "\u{200E}",
+            'RLM U+200F' => "\u{200F}",
+            'LRE U+202A' => "\u{202A}",
+            'RLE U+202B' => "\u{202B}",
+            'PDF U+202C' => "\u{202C}",
+            'LRO U+202D' => "\u{202D}",
+            'RLO U+202E' => "\u{202E}",
+            'WJ U+2060' => "\u{2060}",
+            'InvisibleSep U+2061' => "\u{2061}",
+            'InvisibleSep U+2064' => "\u{2064}",
+            'LRI U+2066' => "\u{2066}",
+            'RLI U+2067' => "\u{2067}",
+            'FSI U+2068' => "\u{2068}",
+            'PDI U+2069' => "\u{2069}",
+            'deprecated U+206A' => "\u{206A}",
+            'deprecated U+206F' => "\u{206F}",
+            'BOM U+FEFF' => "\u{FEFF}",
+        ];
+
+        foreach ($controls as $label => $control) {
+            $details = [
+                'Response' => 'True',
+                'imdbRating' => 'N/A',
+                'Ratings' => [],
+                'Title' => "In{$control}ception{$control}",
+                'Plot' => "a{$control}b",
+            ];
+
+            $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
+
+            $this->assertSame('Inception', $result['title'], "{$label} must be stripped from the title");
+            $this->assertSame('ab', $result['overview'], "{$label} must be stripped from the overview");
+        }
+    }
+
+    /**
+     * [S-omdb-027, omdb-032] Ordering: the Cf strip runs BEFORE the 'N/A'
+     * sentinel gate (same law phlix-omdb-011 pinned for the byte classes) —
+     * a sentinel shielded by zero-width characters or a BOM collapses to
+     * the sentinel and its canonical key is OMITTED, never persisted with
+     * invisible characters wrapping 'N/A'.
+     */
+    public function test_text_field_strips_unicode_controls_before_the_sentinel_gate(): void
+    {
+        foreach (
+            [
+                'BOM-wrapped' => "\u{FEFF}N/A",
+                'ZWJ-smuggled' => "N\u{200D}/A",
+                'RLO-shielded' => "\u{202E}n/a\u{202C}",
+                'zero-width padded' => "\u{200B}\u{200B}N/A\u{2060}",
+            ] as $label => $rated
+        ) {
+            $details = [
+                'Response' => 'True',
+                'imdbRating' => 'N/A',
+                'Ratings' => [],
+                'Title' => 'Inception',
+                'Rated' => $rated,
+            ];
+
+            $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
+
+            $this->assertArrayNotHasKey('official_rating', $result, "{$label} sentinel must collapse to the gate");
+        }
+    }
+
+    /**
+     * [S-omdb-027, omdb-032] Ordering: the Cf strip runs BEFORE the
+     * MAX_FIELD_BYTES cap, so invisible characters never consume cap budget
+     * and cannot push real content out of the emitted window — a field of
+     * 100 ZWSPs (300 invisible bytes) followed by exactly 16384 'a' bytes
+     * emerges as the full 16384-byte run, not a 300-byte-short one.
+     */
+    public function test_text_field_strips_unicode_controls_before_the_byte_cap(): void
+    {
+        $details = [
+            'Response' => 'True',
+            'imdbRating' => 'N/A',
+            'Ratings' => [],
+            'Title' => 'Inception',
+            'Plot' => str_repeat("\u{200B}", 100) . str_repeat('a', 16384),
+        ];
+
+        $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
+
+        $plot = $result['overview'] ?? null;
+        $this->assertIsString($plot);
+        $this->assertSame(16384, strlen($plot), 'cap budget must be spent on real bytes, not stripped Cf');
+        $this->assertSame(str_repeat('a', 16384), $plot);
+    }
+
+    /**
+     * [S-omdb-027, omdb-032] Negative fixture: the widening is surgical.
+     * Legitimate non-ASCII copy — CJK, accented Latin titles, RTL (Arabic
+     * and Hebrew) content — and the near-miss code points that sit beside
+     * the Cf classes the choke strips (U+2065 gap, hair space, en dash,
+     * line/paragraph separators, NBSP, soft hyphen) survive byte-identical.
+     */
+    public function test_text_field_preserves_legitimate_nonascii_copy(): void
+    {
+        $cjk = "\u{6F22}\u{5B57}\u{5371}\u{96AA}\u{3000}\u{308C}";
+        $accented = "Am\u{00E9}lie \u{00C9}t\u{00E9} r\u{00F4}\u{00EA} \u{0100}aba\u{012B}";
+        $arabic = "\u{0627}\u{0644}\u{0639}\u{062C}\u{0648}\u{0632}\u{064A}";
+        $hebrew = "\u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{05E2}\u{05DC}\u{05D1}\u{05D9}";
+        $nearMisses = "x\u{2065}y\u{200A}z\u{2013}\u{2028}\u{2029}\u{00A0}\u{00AD}w";
+
+        $details = [
+            'Response' => 'True',
+            'imdbRating' => 'N/A',
+            'Ratings' => [],
+            'Title' => $accented,
+            'Plot' => $cjk . "\n" . $arabic . "\n" . $hebrew . "\n" . $nearMisses,
+            'Director' => $cjk,
+        ];
+
+        $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
+
+        $this->assertSame($accented, $result['title'], 'accented Latin copy must survive untouched');
+        $this->assertSame($cjk, $result['director'], 'CJK copy must survive untouched');
+        $this->assertSame($details['Plot'], $result['overview'], 'RTL and near-miss code points must survive untouched');
+        $this->assertNotFalse(json_encode($result), 'emitted payload must stay json-encodable');
+    }
+
+    /**
      * [phlix-omdb-011] Consequence: a hostile 3 MiB value emerges bounded to
      * the documented MAX_FIELD_BYTES cap (a megabyte-scale string can never
      * reach host persistence or a UI through textField()).
