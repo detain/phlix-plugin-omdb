@@ -105,6 +105,33 @@ final class OmdbApi
     private const API_BASE = 'https://' . self::API_HOST;
 
     /**
+     * Plugin identity version — MUST track plugin.json "version" (pinned by
+     * test_user_agent_version_tracks_plugin_manifest, the estate's
+     * manifest-sync discipline [S-omdb-012]).
+     */
+    public const PLUGIN_VERSION = '0.4.0';
+
+    /**
+     * Canonical User-Agent for the blocking cURL arm ([S-omdb-012], estate
+     * precedent: the musicbrainz sibling states its identity). An anonymous
+     * request is both a courtesy hole against OMDb's API terms and a debug
+     * blind spot in their edge logs; the string is ASSEMBLED from
+     * {@see self::PLUGIN_VERSION} so it cannot freeze at a stale version
+     * while the manifest moves on.
+     */
+    public const USER_AGENT = 'PhlixOmdbPlugin/' . self::PLUGIN_VERSION
+        . ' (https://github.com/detain/phlix-plugin-omdb)';
+
+    /**
+     * [S-omdb-012] Hard cap on a captured Retry-After header value, applied
+     * at header-parse time: a hostile or buggy edge cache can stream an
+     * arbitrarily long hint, and the raw string rides the transport result
+     * (and cooldown context) downstream. A real hint is one short number or
+     * HTTP-date; 128 chars is generous headroom.
+     */
+    private const MAX_RETRY_AFTER_CHARS = 128;
+
+    /**
      * HTTP request timeout in seconds.
      */
     private const HTTP_TIMEOUT_SEC = 10;
@@ -1537,7 +1564,12 @@ final class OmdbApi
      * deliberately insecure arm, documented at the settings surface as
      * leaking the key in cleartext-query to any intercepting hop.
      *
-     * @return array{ssl: array<string, bool|string>}
+     * [S-omdb-012] The verify-on arm carries a protocol floor
+     * (min_proto_version TLS 1.2) so a chain-valid handshake can never be
+     * negotiated down to a legacy protocol; the opt-out arm stays the
+     * documented all-or-nothing escape hatch, untouched by the floor.
+     *
+     * @return array{ssl: array<string, bool|string|int>}
      */
     private function tlsContext(): array
     {
@@ -1554,6 +1586,7 @@ final class OmdbApi
             'verify_peer' => true,
             'verify_peer_name' => true,
             'allow_self_signed' => false,
+            'min_proto_version' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT,
         ]];
     }
 
@@ -1789,6 +1822,17 @@ final class OmdbApi
      * Retry-After hint ([phlix-omdb-003/004]) so the caller can classify
      * without parsing (or trusting) the body; both are captured before the
      * handle closes, and every return path keeps the full shape.
+     * [S-omdb-012] The hint is substr-capped at header-parse time, and the
+     * scalar options (identity, timeouts, protocol + TLS pins) moved to the
+     * pure {@see curlOptions()} seam so the guard test asserts them by value.
+     *
+     * [omdb-040] Reusable-handle posture, accepted-and-noted: a fresh
+     * handle per dispatch is deliberate. Serial curl_reset reuse is not
+     * trivially clean here — the progress/write/header callbacks bind
+     * per-call by-reference state, so every reuse would have to rebind all
+     * three (or risk a stale $buffer/$retryAfter leaking across requests),
+     * and a handle left half-reconfigured after an abort is a worse failure
+     * class than the syscall it saves on a quota-paced call.
      *
      * @return array{body: string, error: string, status: int, retry_after: ?string}
      */
@@ -1808,6 +1852,9 @@ final class OmdbApi
         // is captured header-side, case-insensitively, last value winning;
         // the raw string is kept and parsed (bounded) by the classifier.
         $retryAfter = null;
+        // [S-omdb-012] Only the stateful callbacks stay inline — they bind
+        // per-call by-reference state and cannot be pure; every scalar pin
+        // rides in from curlOptions().
         curl_setopt_array($handle, [
             CURLOPT_NOPROGRESS => false,
             CURLOPT_XFERINFOFUNCTION => static function ($h, int $dlTotal, int $dlNow) use ($cap): int {
@@ -1823,19 +1870,15 @@ final class OmdbApi
             },
             CURLOPT_HEADERFUNCTION => static function ($h, string $header) use (&$retryAfter): int {
                 if (preg_match('/^retry-after:[ \t]*(.*?)[ \t\r\n]*$/i', $header, $matches) === 1) {
-                    $retryAfter = $matches[1];
+                    // [S-omdb-012] Cap the hint where it is parsed: a
+                    // hostile edge cache can stream an arbitrarily long
+                    // value, and the raw string rides the result downstream.
+                    $retryAfter = substr($matches[1], 0, self::MAX_RETRY_AFTER_CHARS);
                 }
 
                 return strlen($header);
             },
-            CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC,
-            CURLOPT_CONNECTTIMEOUT => self::HTTP_TIMEOUT_SEC,
-            CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
-            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
-            CURLOPT_SSL_VERIFYPEER => $this->useSslVerification,
-            CURLOPT_SSL_VERIFYHOST => $this->useSslVerification ? 2 : 0,
-        ]);
+        ] + $this->curlOptions());
 
         $raw = curl_exec($handle);
         $errno = curl_errno($handle);
@@ -1857,6 +1900,41 @@ final class OmdbApi
         }
 
         return ['body' => $buffer, 'error' => '', 'status' => $status, 'retry_after' => $retryAfter];
+    }
+
+    /**
+     * Scalar options for the blocking cURL arm — the pure half of
+     * {@see performCurlRequest()}'s setopt payload [S-omdb-012].
+     *
+     * Extracted so the guard test asserts every value by reflection instead
+     * of counting source strings: changing HTTP_TIMEOUT_SEC, the protocol
+     * pins or the TLS posture now reddens the value guard directly. The
+     * stateful callbacks cannot live here — they bind per-call
+     * by-reference state — and stay inline in the caller.
+     *
+     * The TLS floor is two-sided: the stream-context arm pins
+     * min_proto_version TLS 1.2 in {@see tlsContext()} and this arm answers
+     * with CURLOPT_SSLVERSION => CURL_SSLVERSION_TLSv1_2 (a minimum, not a
+     * cap — libcurl reads it as "TLS 1.2 or greater"), so no dispatch
+     * negotiates down to a legacy protocol regardless of the verify
+     * toggle. CURLOPT_USERAGENT states the plugin identity from the version
+     * constants, the estate posture the musicbrainz sibling set [S-omdb-012].
+     *
+     * @return array<int, mixed>
+     */
+    private function curlOptions(): array
+    {
+        return [
+            CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC,
+            CURLOPT_CONNECTTIMEOUT => self::HTTP_TIMEOUT_SEC,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+            CURLOPT_SSL_VERIFYPEER => $this->useSslVerification,
+            CURLOPT_SSL_VERIFYHOST => $this->useSslVerification ? 2 : 0,
+            CURLOPT_USERAGENT => self::USER_AGENT,
+            CURLOPT_SSLVERSION => CURL_SSLVERSION_TLSv1_2,
+        ];
     }
 
     /**

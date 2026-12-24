@@ -621,7 +621,9 @@ final class OmdbApiTest extends TestCase
      * pool defaults it to 30s (ConnectionPool.php:47 at lock gen), so the
      * async arm must state 10 explicitly for parity with the cURL arm's
      * CURLOPT_CONNECTTIMEOUT — a stalled connect may not outlive the
-     * advertised budget while holding a pool socket.
+     * advertised budget while holding a pool socket. [S-omdb-012] The
+     * verify-on block also carries the TLS 1.2 protocol floor: a valid
+     * chain must not buy a downgrade to a legacy protocol.
      */
     public function test_http_client_options_verify_tls_by_default(): void
     {
@@ -650,6 +652,7 @@ final class OmdbApiTest extends TestCase
                 'verify_peer' => true,
                 'verify_peer_name' => true,
                 'allow_self_signed' => false,
+                'min_proto_version' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT,
             ]],
             $options['context'],
         );
@@ -2889,28 +2892,121 @@ final class OmdbApiTest extends TestCase
     }
 
     /**
-     * [PG-194] Source pin for the curl arm: the fallback is BOUNDED and
-     * HTTPS-only, and its TLS posture follows the same operator toggle as the
-     * async context ([PG-193]) instead of silently re-opening the hole. A
-     * library-default timeout/unbounded redirect would be a silent regression
-     * the behavioral tests cannot see. [phlix-omdb-032] The VERIFY posture is
-     * no longer in that class: the toggle's reach into the option array is now
-     * pinned behaviorally in both directions by
+     * [PG-194] The curl arm fallback is BOUNDED and HTTPS-only, and its TLS
+     * posture follows the same operator toggle as the async context
+     * ([PG-193]) instead of silently re-opening the hole.
+     *
+     * [S-omdb-012] This was a substr_count tripwire over the source text —
+     * it counted occurrences of option strings and proved nothing about
+     * their values: changing HTTP_TIMEOUT_SEC, or hardcoding an option off,
+     * could leave every assertion green. The scalar options now live in the
+     * pure curlOptions() seam and are asserted BY VALUE via reflection, so
+     * any drift in a value (not just in a string) reddens this guard. The
+     * VERIFY toggle's reach is additionally pinned behaviorally in both
+     * directions by
      * test_real_curl_transport_with_verification_on_refuses_the_self_signed_fixture
-     * (hardcoded-off reddens the verifier-ON leg, hardcoded-on reddens the
-     * verifier-OFF legs); this pin remains as defense in depth.
+     * ([phlix-omdb-032]); this value guard is the first line, that is the
+     * defense in depth.
      */
     public function test_curl_fallback_pins_https_only_bounded_verification_honoring_options(): void
     {
-        $src = self::readSource(__DIR__ . '/../../src/OmdbApi.php');
+        $method = new \ReflectionMethod(OmdbApi::class, 'curlOptions');
+        $method->setAccessible(true);
 
-        $this->assertSame(1, substr_count($src, 'CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC'));
-        $this->assertSame(1, substr_count($src, 'CURLOPT_CONNECTTIMEOUT => self::HTTP_TIMEOUT_SEC'));
-        $this->assertSame(1, substr_count($src, 'CURLOPT_PROTOCOLS => CURLPROTO_HTTPS'));
-        $this->assertSame(1, substr_count($src, 'CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS'));
-        $this->assertSame(1, substr_count($src, 'CURLOPT_SSL_VERIFYPEER => $this->useSslVerification'));
-        $this->assertSame(1, substr_count($src, 'CURLOPT_SSL_VERIFYHOST => $this->useSslVerification ? 2 : 0'));
+        $on = $method->invoke(new OmdbApi('key', true, 0));
+        if (!is_array($on)) {
+            $this->fail('curlOptions() seam must return an array');
+        }
+
+        $this->assertSame(
+            [
+                CURLOPT_TIMEOUT,
+                CURLOPT_CONNECTTIMEOUT,
+                CURLOPT_FOLLOWLOCATION,
+                CURLOPT_PROTOCOLS,
+                CURLOPT_REDIR_PROTOCOLS,
+                CURLOPT_SSL_VERIFYPEER,
+                CURLOPT_SSL_VERIFYHOST,
+                CURLOPT_USERAGENT,
+                CURLOPT_SSLVERSION,
+            ],
+            array_keys($on),
+            'the curl arm must carry exactly the bounded/HTTPS-only/TLS/identity option set',
+        );
+        // [S-omdb-012] literal 10, not the constant: a drift of
+        // HTTP_TIMEOUT_SEC must redden this guard, which is the whole point
+        // of value-asserting instead of text-counting.
+        $this->assertSame(10, $on[CURLOPT_TIMEOUT]);
+        $this->assertSame(10, $on[CURLOPT_CONNECTTIMEOUT]);
+        $this->assertFalse($on[CURLOPT_FOLLOWLOCATION]);
+        $this->assertSame(CURLPROTO_HTTPS, $on[CURLOPT_PROTOCOLS]);
+        $this->assertSame(CURLPROTO_HTTPS, $on[CURLOPT_REDIR_PROTOCOLS]);
+        $this->assertTrue($on[CURLOPT_SSL_VERIFYPEER]);
+        $this->assertSame(2, $on[CURLOPT_SSL_VERIFYHOST]);
+        // [S-omdb-012] stated identity + TLS floor, the two new pins.
+        $this->assertSame(OmdbApi::USER_AGENT, $on[CURLOPT_USERAGENT]);
+        $this->assertSame(CURL_SSLVERSION_TLSv1_2, $on[CURLOPT_SSLVERSION]);
+
+        $off = $method->invoke(new OmdbApi('key', false, 0));
+        if (!is_array($off)) {
+            $this->fail('curlOptions() seam must return an array');
+        }
+
+        $this->assertFalse($off[CURLOPT_SSL_VERIFYPEER], 'the operator opt-out must reach the curl arm');
+        $this->assertSame(0, $off[CURLOPT_SSL_VERIFYHOST]);
+        $this->assertSame(
+            CURL_SSLVERSION_TLSv1_2,
+            $off[CURLOPT_SSLVERSION],
+            'the TLS floor is not part of the opt-out: even verify-off must not negotiate a legacy protocol',
+        );
+
+        $src = self::readSource(__DIR__ . '/../../src/OmdbApi.php');
         $this->assertMatchesRegularExpression('/Worker::\$eventLoopClass/', $src);
+    }
+
+    /**
+     * [S-omdb-012] The User-Agent is assembled from the version constants
+     * and must track the plugin.json manifest — the estate's manifest-sync
+     * discipline (musicbrainz precedent): the identity can never freeze at
+     * a stale version while the manifest moves on.
+     */
+    public function test_user_agent_version_tracks_plugin_manifest(): void
+    {
+        $manifest = json_decode((string) file_get_contents(__DIR__ . '/../../plugin.json'), true);
+        if (!is_array($manifest)) {
+            $this->fail('plugin.json must be valid JSON');
+        }
+
+        $version = $manifest['version'] ?? '';
+        $this->assertIsString($version, 'plugin.json version must be a string');
+        $this->assertNotSame('', $version);
+
+        $this->assertSame(
+            $version,
+            OmdbApi::PLUGIN_VERSION,
+            'PLUGIN_VERSION must track the plugin.json version',
+        );
+        $this->assertStringContainsString(
+            '/' . $version . ' ',
+            OmdbApi::USER_AGENT,
+            'the canonical UA must self-identify with the manifest version',
+        );
+    }
+
+    /**
+     * [S-omdb-012] The Retry-After capture is substr-capped at header-parse
+     * time: a hostile edge cache streaming a 300-character hint can never
+     * ride an unbounded string through the transport result and the
+     * cooldown context downstream.
+     */
+    public function test_retry_after_capture_is_capped_at_header_parse_time(): void
+    {
+        $r = $this->realCurlRoundTrip('throttle-429-longhint');
+
+        $this->assertSame(429, $r['status']);
+        $this->assertNotNull($r['retry_after'], 'the hint must still be captured');
+        $this->assertSame(128, strlen((string) $r['retry_after']), 'the raw hint is capped to 128 chars');
+        $this->assertSame(str_repeat('7', 128), $r['retry_after'], 'the cap keeps the leading bytes');
     }
 
     /**
@@ -4057,9 +4153,10 @@ final class OmdbApiTest extends TestCase
      * [phlix-omdb-032] TLS-verify=ON behavioral leg: the verifier-ON object
      * driven through the REAL cURL arm must be REFUSED at the handshake by
      * the self-signed fixture. The toggle's reach into performCurlRequest's
-     * option array is what this pins — the source-string regex pins above
-     * (CURLOPT_SSL_VERIFYPEER/VERIFYHOST substr_count) stay, but they are no
-     * longer the sole evidence: a wiring regression that hardcodes the
+     * option array is what this pins — the value guard on curlOptions()
+     * above (test_curl_fallback_pins_https_only_bounded_verification_honoring_options,
+     * [S-omdb-012]) states the wiring, but it is no longer the sole
+     * evidence: a wiring regression that hardcodes the
      * verification options off (or otherwise drops the toggle from the
      * cURL arm) lets this handshake complete and reddens this test while
      * every verifier-OFF leg stays green.

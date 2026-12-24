@@ -6,7 +6,7 @@
  * Usage: php OmdbTlsFixtureServer.php <pem> <mode>
  * Prints the listening port on its first stdout line, serves exactly one
  * request, then exits. Modes: ok | declared-oversize | chunked-oversize |
- * redirect-302 | throttle-429.
+ * redirect-302 | throttle-429 | throttle-429-longhint.
  */
 
 declare(strict_types=1);
@@ -60,6 +60,15 @@ if ($mode === 'ok') {
     // Lower-case header name pins the case-insensitive Retry-After capture.
     $body = '<html><body>Too Many Requests</body></html>';
     @fwrite($conn, "HTTP/1.1 429 Too Many Requests\r\nretry-after: 30\r\nContent-Type: text/html\r\nContent-Length: " . strlen($body) . "\r\nConnection: close\r\n\r\n" . $body);
+} elseif ($mode === 'throttle-429-longhint') {
+    // [S-omdb-012] A 300-char hint: the capture must substr-cap the raw
+    // value at header-parse time, so the transport result never carries an
+    // unbounded attacker-controlled string downstream.
+    $body = '<html><body>Too Many Requests</body></html>';
+    $hint = str_repeat('7', 300);
+    @fwrite($conn, "HTTP/1.1 429 Too Many Requests\r\nretry-after: $hint\r\n"
+        . "Content-Type: text/html\r\nContent-Length: " . strlen($body) . "\r\n"
+        . "Connection: close\r\n\r\n" . $body);
 } elseif ($mode === 'declared-oversize') {
     @fwrite($conn, "HTTP/1.1 200 OK\r\nContent-Length: $over\r\nConnection: close\r\n\r\n" . str_repeat('a', 1024));
     usleep(500000);
