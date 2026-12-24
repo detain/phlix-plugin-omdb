@@ -3877,7 +3877,8 @@ final class OmdbApiTest extends TestCase
     /**
      * [phlix-omdb-003] A rate-limit HTML wall (no JSON marker anywhere) used
      * to land as a silent decode failure; the cURL arm now classifies 429 by
-     * code alone: cooldown armed on the daily fallback, exactly one warning,
+     * code alone: cooldown armed on the daily fallback (the arm [S-omdb-005]
+     * reserves for 429 and the daily envelope family), exactly one warning,
      * null to the caller.
      */
     public function test_curl_arm_arms_the_cooldown_from_a_429_html_body_without_any_marker(): void
@@ -4057,11 +4058,14 @@ final class OmdbApiTest extends TestCase
     }
 
     /**
-     * [phlix-omdb-003] 403 joins the throttle class (key-state refusals in
-     * OMDb's shape): async arm, no header, daily-midnight fallback, single
-     * redacted warning.
+     * [S-omdb-005] 403 joins the throttle class (key-state refusals in
+     * OMDb's shape) but NOT the day-reset arm: async arm, no header, the
+     * bounded 300 s window the auth/burst idiom uses, single redacted
+     * warning with the 403 family wording. (Supersedes the
+     * [phlix-omdb-003] midnight fallback for this family — a refusal says
+     * nothing about the day allowance.)
      */
-    public function test_async_arm_arms_the_daily_fallback_from_a_403_status(): void
+    public function test_async_arm_arms_the_bounded_window_from_a_403_status(): void
     {
         $logger = new OmdbCapturingLogger();
         $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
@@ -4072,12 +4076,241 @@ final class OmdbApiTest extends TestCase
 
         $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
         $this->assertIsInt($until);
-        $this->assertGreaterThan(time(), $until);
-        $this->assertSame(0, $until % 86400);
+        $this->assertGreaterThanOrEqual(time() + 298, $until, 'a no-hint 403 arms the bounded window, not midnight');
+        $this->assertLessThanOrEqual(time() + 302, $until);
 
         $this->assertCount(1, $logger->records);
-        $this->assertStringContainsString('OMDb throttled the API key (HTTP 403)', $logger->records[0][1]);
+        $this->assertStringContainsString('OMDb refused the API key (HTTP 403)', $logger->records[0][1]);
         $this->assertSame(403, $logger->records[0][2]['status']);
+        $this->assertSame('status-403', $logger->records[0][2]['family']);
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($logger->records));
+    }
+
+    /**
+     * [S-omdb-005] The per-family fallback dataset on the blocking arm:
+     * every no-hint throttle status arms ITS family window — 429 the day
+     * reset (midnight-aligned, the [phlix-omdb-003] arm it keeps), 403 and
+     * the upstream bucket the bounded 300 s (the AUTH_COOLDOWN_SEC idiom) —
+     * with family-distinguishable wording, exactly one warning, and the
+     * family tag riding the log context. 451 rides the bucket: the >=429
+     * membership law stays byte-identical, only the fallback arm splits.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('throttleFallbackFamilyProvider')]
+    public function test_curl_arm_arms_the_family_fallback_per_status(int $status, bool $dayArm, string $wording): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => [
+            'body' => '<html>edge wall</html>',
+            'error' => '',
+            'status' => $status,
+        ]);
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'));
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+        $this->assertGreaterThan(time(), $until, 'every throttle family arms a live window');
+
+        if ($dayArm === true) {
+            $this->assertSame(0, $until % 86400, 'only 429 keeps the next-UTC-midnight fallback');
+        } else {
+            $this->assertGreaterThanOrEqual(time() + 298, $until, 'the bounded fallback is the 300 s window');
+            $this->assertLessThanOrEqual(time() + 302, $until);
+        }
+
+        $this->assertCount(1, $logger->records, 'exactly one family warning per breach');
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame('warning', $level);
+        $this->assertStringContainsString($wording, $message);
+        $this->assertSame($status, $context['status']);
+        $this->assertArrayHasKey('family', $context, 'the family tag rides the log');
+        $this->assertArrayNotHasKey('retry_after_seconds', $context, 'no hint means the family fallback');
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
+    }
+
+    /** @return array<string, array{int, bool, string}> */
+    public static function throttleFallbackFamilyProvider(): array
+    {
+        return [
+            '403 refusal' => [403, false, 'OMDb refused the API key (HTTP 403)'],
+            '429 rate limit' => [429, true, 'OMDb throttled the API key (HTTP 429)'],
+            '500 server error' => [500, false, 'OMDb upstream answered HTTP 500'],
+            '502 bad gateway' => [502, false, 'OMDb upstream answered HTTP 502'],
+            '503 unavailable' => [503, false, 'OMDb upstream answered HTTP 503'],
+            '504 gateway timeout' => [504, false, 'OMDb upstream answered HTTP 504'],
+            '451 edge code rides the bucket' => [451, false, 'OMDb upstream answered HTTP 451'],
+        ];
+    }
+
+    /**
+     * [S-omdb-005] The hint is parsed for ALL 5xx, not only 429: a 500
+     * carrying Retry-After: 20 arms now+~20 (the hint beats the family
+     * fallback) with the upstream wording and the hint seconds riding the
+     * context exactly as they do on 429.
+     */
+    public function test_curl_arm_honors_a_retry_after_hint_on_a_500(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => [
+            'body' => '',
+            'error' => '',
+            'status' => 500,
+            'retry_after' => '20',
+        ]);
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'));
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertGreaterThanOrEqual(time() + 18, $until, 'the hint beats the bounded family fallback');
+        $this->assertLessThanOrEqual(time() + 22, $until);
+
+        $this->assertCount(1, $logger->records);
+        $this->assertStringContainsString('OMDb upstream answered HTTP 500', $logger->records[0][1]);
+        $this->assertSame(20, $logger->records[0][2]['retry_after_seconds']);
+        $this->assertSame('status-5xx', $logger->records[0][2]['family']);
+    }
+
+    /**
+     * [S-omdb-005] The third consecutive transport failure (connect/TLS/DNS
+     * class — the error arm, never a status refusal) arms a short bounded
+     * cooldown through the same single store, and the very next dispatch is
+     * suppressed at the gate before the transport is dialed. The first two
+     * failures keep their old shape: one warning, null, no cooldown.
+     */
+    public function test_three_consecutive_transport_failures_arm_a_short_cooldown(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
+        $this->neutralizeRateLimitSleep($api);
+
+        $calls = 0;
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static function (string $url) use (&$calls): array {
+            $calls++;
+
+            return ['body' => '', 'error' => 'connect to www.omdbapi.com:443 failed', 'status' => 0];
+        });
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'));
+            $this->assertFalse($api->isOverLimitCoolingDown(), 'one failure is network weather, not a cooldown');
+            $this->assertNull($api->getByImdbId('tt1375666'));
+            $this->assertFalse($api->isOverLimitCoolingDown(), 'two still ride the old warning-and-null path');
+            $this->assertNull($api->getByImdbId('tt1375666'));
+            $this->assertTrue($api->isOverLimitCoolingDown(), 'the third arms the failure cooldown');
+            $this->assertNull($api->getByImdbId('tt1375666'), 'the fourth is suppressed at the gate');
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertSame(3, $calls, 'the cooldown stops the retry storm before the transport');
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertGreaterThanOrEqual(time() + 58, $until, 'the failure window is short and bounded');
+        $this->assertLessThanOrEqual(time() + 62, $until);
+
+        // Three error warnings, then the cooldown warning, then the suppression info.
+        $this->assertCount(5, $logger->records);
+        $this->assertSame('OMDb HTTP error', $logger->records[0][1]);
+        $this->assertSame('warning', $logger->records[3][0]);
+        $this->assertStringContainsString('transport unreachable', $logger->records[3][1]);
+        $this->assertStringContainsString('short bounded cooldown armed', $logger->records[3][1]);
+        $this->assertArrayHasKey('cooldown_seconds', $logger->records[3][2]);
+        $this->assertSame('info', $logger->records[4][0]);
+        $this->assertStringContainsString('suppressed', $logger->records[4][1]);
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($logger->records));
+    }
+
+    /**
+     * [S-omdb-005] The counter counts CONSECUTIVE failures: two failures, an
+     * arriving response (any status — a 404 proves the route is alive), then
+     * two more failures never reach the threshold: no cooldown ever arms and
+     * every dispatch still reaches the transport.
+     */
+    public function test_an_arriving_response_resets_the_transport_failure_run(): void
+    {
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, null);
+        $this->neutralizeRateLimitSleep($api);
+
+        $script = ['fail', 'fail', 'answer', 'fail', 'fail'];
+        $calls = 0;
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static function (string $url) use (&$calls, $script): array {
+            $mode = $script[$calls++];
+
+            return $mode === 'fail'
+                ? ['body' => '', 'error' => 'SSL connect error', 'status' => 0]
+                : ['body' => '{"Response":"False","Error":"Movie not found."}', 'error' => '', 'status' => 404];
+        });
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            for ($i = 0; $i < 5; $i++) {
+                $this->assertNull($api->getByImdbId('tt1375666'));
+                $this->assertFalse($api->isOverLimitCoolingDown(), 'the broken run stays under the threshold (dispatch ' . ($i + 1) . ')');
+            }
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertSame(5, $calls, 'nothing was ever suppressed — the run never reached the threshold');
+    }
+
+    /**
+     * [S-omdb-005] The async arm counts the same class: its error callback
+     * (the shape a connect/TLS/DNS failure takes) arms the short cooldown on
+     * the third consecutive failure, and the gate suppresses the fourth
+     * before the wire.
+     */
+    public function test_async_arm_counts_consecutive_transport_failures(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger);
+        $this->neutralizeRateLimitSleep($api);
+        $client = new OmdbFakeHttpClient();
+        $this->injectClient($api, $client);
+
+        for ($i = 0; $i < 3; $i++) {
+            $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
+        }
+
+        $this->assertTrue($api->isOverLimitCoolingDown(), 'three inline connection-refused errors arm the failure cooldown');
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertGreaterThanOrEqual(time() + 58, $until);
+        $this->assertLessThanOrEqual(time() + 62, $until);
+
+        $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertCount(3, $client->wireUrls, 'the fourth never reaches the wire');
+
+        $this->assertCount(5, $logger->records);
+        $this->assertStringContainsString('transport unreachable', $logger->records[3][1]);
+        $this->assertSame('info', $logger->records[4][0]);
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($logger->records));
     }
 

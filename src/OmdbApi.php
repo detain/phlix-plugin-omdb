@@ -229,6 +229,18 @@ final class OmdbApi
     private const LIMIT_FAMILY_AUTH = 'auth';
 
     /**
+     * [S-omdb-005] Transport-side status-family tags — the arm-shape
+     * vocabulary of {@see throttleStatusFamily()}. The class membership is
+     * unchanged from [phlix-omdb-003] (403 and everything from 429 up); what
+     * the split adds is the FALLBACK each member arms when no Retry-After
+     * hint rides along: only the 429 family keeps the day-reset arm, because
+     * only a 429 says "your allowance rolled" — a 403 or a 5xx does not.
+     */
+    private const STATUS_FAMILY_403 = 'status-403';
+    private const STATUS_FAMILY_429 = 'status-429';
+    private const STATUS_FAMILY_5XX = 'status-5xx';
+
+    /**
      * [phlix-omdb-007] Duration of the per-minute burst cooldown in seconds.
      * The upstream ceiling rolls over on the minute; five minutes covers the
      * window generously while staying a fraction of the 15-minute bound the
@@ -245,6 +257,35 @@ final class OmdbApi
      * the key-rotation carry exemption and the expiry path.
      */
     private const AUTH_COOLDOWN_SEC = 300;
+
+    /**
+     * [S-omdb-005] Bounded fallback arm for a throttle-class status that
+     * carries no Retry-After hint and does not speak of the day allowance —
+     * 403 and the upstream (5xx) bucket. Only 429 and the daily envelope
+     * family say "the allowance rolled over", and only those may arm until
+     * UTC midnight; a key-state refusal or an edge-cache hiccup cooling the
+     * key for the rest of the day is the wrong shape. Same 300-second idiom
+     * as {@see BURST_COOLDOWN_SEC} and {@see AUTH_COOLDOWN_SEC}.
+     */
+    private const STATUS_COOLDOWN_SEC = 300;
+
+    /**
+     * [S-omdb-005] Consecutive transport failures (connect/TLS/DNS class —
+     * the error arms, never a status refusal) that arm the failure cooldown.
+     * One or two dropped round trips are ordinary network weather; a run of
+     * three means the endpoint is unreachable and every further dispatch is
+     * a wasted worker tick, so the retry storm is bounded at the third.
+     */
+    private const TRANSPORT_FAILURE_THRESHOLD = 3;
+
+    /**
+     * [S-omdb-005] Short bounded cooldown armed by
+     * {@see TRANSPORT_FAILURE_THRESHOLD} consecutive transport failures. A
+     * connectivity outage is not a quota event, so the window is a minute —
+     * long enough to stop a tight retry loop cold, short enough that a route
+     * healing inside the minute is not penalised past its healing.
+     */
+    private const TRANSPORT_FAILURE_COOLDOWN_SEC = 60;
 
     /**
      * Lower-cased substrings of the envelope Error field that mean "this
@@ -367,6 +408,14 @@ final class OmdbApi
      * the class docblock's daily-limit posture.
      */
     private int $overLimitCooldownUntil = 0;
+
+    /**
+     * [S-omdb-005] Consecutive transport failures since the last response
+     * that actually arrived (see {@see noteTransportFailure()}); reset on
+     * every arriving response and on arming the failure cooldown.
+     * Process-local, like the cooldown store itself.
+     */
+    private int $consecutiveTransportFailures = 0;
 
     /**
      * Sleep function for the rate-limit delay ({@see enforceRateLimit()})
@@ -872,8 +921,8 @@ final class OmdbApi
         }
 
         // Cache hits above cost zero quota; misses during ANY cooldown window
-        // (daily, burst, auth, or transport throttle) must not burn the key
-        // again before its window expires.
+        // (daily, burst, auth, transport throttle, or transport-failure) must
+        // not burn the key again before its window expires.
         if ($this->overLimitCooldownUntil > time()) {
             $this->logger?->info('OMDb request suppressed (key cooldown active)', [
                 'url' => $this->redactSecrets($url),
@@ -913,7 +962,7 @@ final class OmdbApi
             return $this->admitResponse($response, $url, $cacheKey, $curlRawLength);
         }
 
-        $state = ['response' => null, 'error' => null, 'done' => false, 'raw_length' => null];
+        $state = ['response' => null, 'error' => null, 'done' => false, 'raw_length' => null, 'reached' => false];
         $client = $this->getHttpClient();
 
         $client->request($url, [
@@ -928,6 +977,10 @@ final class OmdbApi
             'allow_redirects' => ['max' => 0],
             'success' => function (Response $response) use (&$state, $url): void {
                 $status = $response->getStatusCode();
+                // [S-omdb-005] A response arrived — ANY status proves the
+                // route is alive, so the consecutive-failure run breaks here.
+                $state['reached'] = true;
+                $this->consecutiveTransportFailures = 0;
                 if ($status >= 300 && $status < 400) {
                     $state['error'] = new \RuntimeException('OMDb redirect refused (HTTP ' . $status . ')');
                     $state['done'] = true;
@@ -940,8 +993,9 @@ final class OmdbApi
                 // body handling: OMDb rate limits answer in HTML, and that
                 // used to die in the decode sink as a near-silent null
                 // feeding a 0.25 s retry storm.
-                if (self::isThrottleStatus($status) === true) {
-                    $this->armThrottleCooldown($url, $status, $response->getHeaderLine('Retry-After'));
+                $family = self::throttleStatusFamily($status);
+                if ($family !== null) {
+                    $this->armThrottleCooldown($url, $status, $family, $response->getHeaderLine('Retry-After'));
                     $state['done'] = true;
 
                     return;
@@ -1030,6 +1084,10 @@ final class OmdbApi
                 'backstop_sec' => self::HTTP_TIMEOUT_SEC + 1,
             ]);
 
+            // [S-omdb-005] A transport that never answers is the same storm
+            // class as a connect refusal: count it.
+            $this->noteTransportFailure($url);
+
             return null;
         }
 
@@ -1043,6 +1101,14 @@ final class OmdbApi
                 'url' => $this->redactSecrets($url),
                 'error' => $this->redactSecrets($errorMessage),
             ]);
+
+            // [S-omdb-005] An error with no response ever arriving is the
+            // connect/TLS/DNS class the failure counter counts; a local
+            // refusal (redirect/oversize/non-JSON) rode a live route — the
+            // success callback already reset the run.
+            if ($state['reached'] === false) {
+                $this->noteTransportFailure($url);
+            }
 
             return null;
         }
@@ -1334,8 +1400,10 @@ final class OmdbApi
 
     /**
      * [S-omdb-02 law] THE single cooldown-arming helper: every path that
-     * suppresses dispatch — the three envelope families here and the
-     * transport-side throttle status via {@see armThrottleCooldown()} —
+     * suppresses dispatch — the three envelope families here, the
+     * transport-side throttle status via {@see armThrottleCooldown()} and
+     * the consecutive-transport-failure arm via
+     * {@see noteTransportFailure()} —
      * stores through exactly this assignment and announces through exactly
      * this sink, so the state lives on one property and no arming path is
      * ever silent (redacted URL, UTC instant, and duration always ride the
@@ -1358,8 +1426,10 @@ final class OmdbApi
 
     /**
      * Next UTC-midnight epoch instant after $now — the day-reset boundary
-     * shared by the daily envelope family and the no-hint throttle fallback
+     * shared by the daily envelope family and the no-hint 429 fallback
      * (one computation, both arming paths [S-omdb-02 convergence]).
+     * [S-omdb-005] reserved: the ONLY no-hint arm that reaches midnight is
+     * the one whose signal actually speaks of the day allowance.
      */
     private static function nextUtcMidnight(int $now): int
     {
@@ -1369,45 +1439,126 @@ final class OmdbApi
     /**
      * Transport-side throttle class: the statuses OMDb (or its edge cache)
      * uses to say "back off" — 403 and everything from 429 up
-     * ([phlix-omdb-003/004]). Classified from the response code alone, so a
+     * ([phlix-omdb-003]). Classified from the response code alone, so a
      * non-JSON rate-limit wall is handled without ever decoding it.
+     *
+     * [S-omdb-005] The class now carries its family: 403 (key-state
+     * refusal), 429 (the rate-limit answer that speaks of the rolling
+     * allowance) and the upstream bucket for everything else the old >=429
+     * law covered. Membership is byte-identical to [phlix-omdb-003] — the
+     * split decides only the no-hint FALLBACK arm and the log wording, never
+     * which statuses arm at all. null means the status is not throttle class
+     * and must keep flowing the ordinary admission laws.
      */
-    private static function isThrottleStatus(int $status): bool
+    private static function throttleStatusFamily(int $status): ?string
     {
-        return $status === 403 || $status >= 429;
+        if ($status === 403) {
+            return self::STATUS_FAMILY_403;
+        }
+
+        if ($status === 429) {
+            return self::STATUS_FAMILY_429;
+        }
+
+        if ($status >= 429) {
+            // 500/502/503/504 and the rare edge-cache codes between 429 and
+            // 500 (e.g. 451): everything the old >=429 arm covered beyond
+            // plain 429 keeps arming; nothing below 429 joins.
+            return self::STATUS_FAMILY_5XX;
+        }
+
+        return null;
     }
 
     /**
      * Arm the key cooldown from a throttle status, honouring Retry-After
-     * (delta-seconds or HTTP-date) within the daily bound; an absent,
-     * unparseable or past-dated hint falls back to the same next-UTC-midnight
-     * arm the daily-envelope breach uses. The arming itself funnels through
-     * the single helper [S-omdb-02 convergence]; the status path keeps only
-     * its own arithmetic (the hint) and context (code + hint seconds). Logs
-     * either way — the suppression is never silent ([phlix-omdb-003]).
+     * (delta-seconds or HTTP-date) within the daily bound on EVERY family —
+     * the hint is parsed for all throttle statuses, not only 429
+     * [S-omdb-005]. Without a hint the arm is family-shaped: only 429 keeps
+     * the next-UTC-midnight arm the daily-envelope breach uses (it is the
+     * only status that speaks of the allowance rolling over); 403 and the
+     * upstream bucket arm the bounded {@see STATUS_COOLDOWN_SEC} window —
+     * the AUTH_COOLDOWN_SEC idiom — so a refusal or an edge hiccup never
+     * strands the key for the rest of the day. Each family announces through
+     * its own distinguishable wording. The arming itself funnels through the
+     * single helper [S-omdb-02 convergence]; the status path keeps only its
+     * own arithmetic (hint or family fallback) and context (code + family +
+     * hint seconds). Logs either way — the suppression is never silent
+     * ([phlix-omdb-003]).
      */
-    private function armThrottleCooldown(string $url, int $status, ?string $retryAfter): void
+    private function armThrottleCooldown(string $url, int $status, string $family, ?string $retryAfter): void
     {
         $now = $this->utcNow();
         $seconds = self::parseRetryAfterSeconds($retryAfter, $now);
 
-        if ($seconds === null) {
+        if ($seconds !== null) {
+            $until = $now + min($seconds, self::UTC_DAY_SECONDS);
+        } elseif ($family === self::STATUS_FAMILY_429) {
             $until = self::nextUtcMidnight($now);
         } else {
-            $until = $now + min($seconds, self::UTC_DAY_SECONDS);
+            $until = $now + self::STATUS_COOLDOWN_SEC;
         }
 
-        $context = ['status' => $status];
+        $context = ['status' => $status, 'family' => $family];
         if ($seconds !== null) {
             $context['retry_after_seconds'] = min($seconds, self::UTC_DAY_SECONDS);
         }
 
+        $this->armCooldown($until, self::throttleCooldownMessage($family, $status), $url, $context);
+    }
+
+    /**
+     * [S-omdb-005] Family-distinguishable wording for the status-side arm.
+     * The 429 line keeps its [phlix-omdb-003] text (it is the day-reset
+     * shape); 403 and the upstream bucket name the bounded window
+     * explicitly — "not the day reset" is the burst family's established
+     * wording for exactly that distinction — so a log reader can tell the
+     * three arms apart without decoding the status number.
+     */
+    private static function throttleCooldownMessage(string $family, int $status): string
+    {
+        if ($family === self::STATUS_FAMILY_429) {
+            return 'OMDb throttled the API key (HTTP 429); '
+                . 'cooldown armed without an over-limit envelope';
+        }
+
+        if ($family === self::STATUS_FAMILY_403) {
+            return 'OMDb refused the API key (HTTP 403); '
+                . 'short bounded cooldown armed, not the day reset';
+        }
+
+        return 'OMDb upstream answered HTTP ' . $status . '; '
+            . 'short bounded cooldown armed, not the day reset';
+    }
+
+    /**
+     * [S-omdb-005] Count one consecutive transport failure — the connect/
+     * TLS/DNS class only: the cURL error arm, the async error callback when
+     * no response ever arrived, and the never-responded backstop. One or two
+     * dropped round trips are network weather and keep their old shape (one
+     * warning, null to the caller, no cooldown); the third in a row says the
+     * endpoint is unreachable and every further dispatch is a wasted worker
+     * tick, so a short bounded {@see TRANSPORT_FAILURE_COOLDOWN_SEC} window
+     * arms through the same single helper [S-omdb-02 convergence]. The run
+     * resets on the arm (a still-broken endpoint re-arms once per window,
+     * never compounds) and on every arriving response — a 4xx or a 5xx
+     * proves the route itself is alive.
+     */
+    private function noteTransportFailure(string $url): void
+    {
+        $this->consecutiveTransportFailures++;
+
+        if ($this->consecutiveTransportFailures < self::TRANSPORT_FAILURE_THRESHOLD) {
+            return;
+        }
+
+        $this->consecutiveTransportFailures = 0;
+
         $this->armCooldown(
-            $until,
-            'OMDb throttled the API key (HTTP ' . $status . '); '
-                . 'cooldown armed without an over-limit envelope',
+            $this->utcNow() + self::TRANSPORT_FAILURE_COOLDOWN_SEC,
+            'OMDb transport unreachable (' . self::TRANSPORT_FAILURE_THRESHOLD
+                . ' consecutive connect/TLS/DNS failures); short bounded cooldown armed',
             $url,
-            $context,
         );
     }
 
@@ -1449,9 +1600,9 @@ final class OmdbApi
     }
 
     /**
-     * Whether a key cooldown (daily, burst, auth, or transport throttle —
-     * all armed through {@see armCooldown()}) is currently suppressing
-     * dispatch.
+     * Whether a key cooldown (daily, burst, auth, transport throttle, or
+     * transport-failure — all armed through {@see armCooldown()}) is
+     * currently suppressing dispatch.
      */
     public function isOverLimitCoolingDown(): bool
     {
@@ -1721,8 +1872,16 @@ final class OmdbApi
                 'error' => $this->redactSecrets($result['error']),
             ]);
 
+            // [S-omdb-005] No response arrived: connect/TLS/DNS class —
+            // count it toward the consecutive-failure cooldown.
+            $this->noteTransportFailure($url);
+
             return null;
         }
+
+        // [S-omdb-005] A response arrived: any status — 4xx/5xx included —
+        // proves the route is alive, so the failure run breaks here.
+        $this->consecutiveTransportFailures = 0;
 
         // [phlix-omdb-041] The body is in hand: its byte length rides out to
         // the admission check, which pre-rejects on it before serialize().
@@ -1746,11 +1905,12 @@ final class OmdbApi
             return null;
         }
 
-        if (self::isThrottleStatus($status) === true) {
+        $family = self::throttleStatusFamily($status);
+        if ($family !== null) {
             // [phlix-omdb-003] Classified before size/empty/decode handling:
             // a rate-limit HTML wall arms the cooldown and announces; it is
             // NOT a JSON failure and must not be treated (or logged) as one.
-            $this->armThrottleCooldown($url, $status, $retryAfter);
+            $this->armThrottleCooldown($url, $status, $family, $retryAfter);
 
             return null;
         }
