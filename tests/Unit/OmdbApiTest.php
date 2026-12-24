@@ -4087,4 +4087,110 @@ final class OmdbApiTest extends TestCase
         $this->assertSame(200, $accepted['status']);
         $this->assertSame('{"Response":"True","Title":"Inception"}', $accepted['body']);
     }
+
+    // -------------------------------------------------------------------------
+    // [phlix-omdb-004] atomic: reserve-before-yield pacer + real sleep coverage
+    // -------------------------------------------------------------------------
+
+    /**
+     * [phlix-omdb-004] The pacer reserves the slot and publishes the horizon
+     * BEFORE yielding. With a scripted horizon (the previous dispatch's slot
+     * 0.15 s ahead of now — elapsed 0.1 s < interval) the capturing
+     * $timerSleep seam must see first a sleep of ~= interval minus elapsed,
+     * then — re-entered at the same instant, behind the freshly published
+     * horizon — a second sleep a full interval longer. Once the scripted
+     * word is in the past (elapsed >= interval) the seam must not be driven
+     * again. The captures are the evidence: deleting the seam call reddens
+     * this, and a stamp-after-sleep pacer reddens the second capture.
+     */
+    public function test_pacer_sleeps_to_the_reserved_slot_and_skips_past_horizons(): void
+    {
+        $api = new OmdbApi('key', true, 0);
+
+        /** @var array<int, float> $slept */
+        $slept = [];
+        $sleep = new \ReflectionProperty(OmdbApi::class, 'timerSleep');
+        $sleep->setAccessible(true);
+        $sleep->setValue($api, static function (float $seconds) use (&$slept): void {
+            $slept[] = $seconds;
+        });
+
+        $word = new \ReflectionProperty(OmdbApi::class, 'lastRequestTimestamp');
+        $word->setAccessible(true);
+
+        $clock = new \ReflectionMethod(OmdbApi::class, 'clock');
+        $clock->setAccessible(true);
+
+        $pacer = new \ReflectionMethod(OmdbApi::class, 'enforceRateLimit');
+        $pacer->setAccessible(true);
+
+        $now = $clock->invoke($api);
+        if (!is_float($now)) {
+            $this->fail('clock() seam must return a float');
+        }
+        $word->setValue($api, $now + 0.15);
+
+        $pacer->invoke($api);
+        $this->assertCount(1, $slept, 'a caller inside the reserved horizon must sleep');
+        $this->assertEqualsWithDelta(0.15, $slept[0], 0.01, 'first sleep ~= interval minus elapsed');
+
+        $pacer->invoke($api);
+        $this->assertCount(2, $slept, 'an entrant behind the published horizon must sleep too');
+        $this->assertEqualsWithDelta(0.40, $slept[1], 0.02, 'the second reserve stacks a full interval');
+
+        $this->assertGreaterThan(
+            $now + 0.64,
+            $word->getValue($api),
+            'each entry moves the horizon synchronously, before any sleep'
+        );
+
+        $late = $clock->invoke($api);
+        if (!is_float($late)) {
+            $this->fail('clock() seam must return a float');
+        }
+        $word->setValue($api, $late - 1.0);
+        $pacer->invoke($api);
+        $this->assertCount(2, $slept, 'past the horizon (elapsed >= interval) there must be no sleep');
+    }
+
+    /**
+     * [phlix-omdb-004] Interleaved dispatch through the jsonFetcher seam: a
+     * second httpGetJson enters the pacer while the first is still in
+     * flight — the shape two concurrent fibers produce — and must not
+     * dispatch before the first call's reserved slot has passed. The seam
+     * stamps its own entry instant; the DEFAULT $timerSleep (real usleep on
+     * the v4 lock generation, never neutralized here) does the waiting, so
+     * the recorded gap is honest wall time. The 0.01 s slack covers the
+     * microsecond drift between the pacer's clock() read and the fetcher's
+     * entry stamp — the constant itself is pinned at exactly 0.25 by
+     * test_rate_limit_interval_is_025_seconds.
+     */
+    public function test_interleaved_dispatches_stay_the_floor_apart(): void
+    {
+        /** @var array<int, float> $dispatched */
+        $dispatched = [];
+
+        /** @var (\Closure(): void)|null $reentry */
+        $reentry = null;
+
+        $fetcher = function (string $url) use (&$dispatched, &$reentry): array {
+            $dispatched[] = hrtime(true) / 1_000_000_000.0;
+            if (count($dispatched) === 1 && $reentry !== null) {
+                $reentry();
+            }
+
+            return ['Response' => 'True', 'Title' => 'Inception'];
+        };
+
+        $api = new OmdbApi('key', true, 0, null, $fetcher);
+        $reentry = static function () use ($api): void {
+            $api->getByImdbId('tt0111161');
+        };
+
+        $this->assertIsArray($api->getByImdbId('tt1375666'));
+
+        $this->assertCount(2, $dispatched, 'both dispatches must have left');
+        $gap = $dispatched[1] - $dispatched[0];
+        $this->assertGreaterThanOrEqual(0.24, $gap, 'the interleaved dispatch must wait out the reserved slot');
+    }
 }

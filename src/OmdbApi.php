@@ -310,8 +310,11 @@ final class OmdbApi
 
     /**
      * Monotonic seconds reading ({@see clock()} — hrtime based, not a Unix
-     * wall-clock timestamp) at the last API request dispatch, for rate
-     * limiting. Only ever compared against clock() values.
+     * wall-clock timestamp): the pacer word, holding the EARLIEST instant
+     * the next HTTP dispatch may leave this instance — the reserved slot
+     * horizon, not the last dispatch time ([phlix-omdb-004]
+     * reserve-before-yield, see {@see enforceRateLimit()}). Only ever
+     * compared against clock() values.
      */
     private float $lastRequestTimestamp = 0.0;
 
@@ -1772,11 +1775,26 @@ final class OmdbApi
     }
 
     /**
-     * Enforce rate limiting by sleeping if needed.
+     * Enforce the 0.25s dispatch floor with reserve-before-yield pacing.
+     *
+     * [phlix-omdb-004] The slot is reserved and published SYNCHRONOUSLY,
+     * before any await: slot = max(last, now) is this dispatch's earliest
+     * instant, the horizon next = slot + interval is written to
+     * {@see $lastRequestTimestamp} first, and only then does the coroutine
+     * yield to sleep-to-slot. The old pacer slept first and stamped the
+     * clock after, so two fibers entering before either slept both computed
+     * the same wait and dispatched together — the floor held only for
+     * strictly sequential callers. With reservation ahead of the yield,
+     * every concurrent entrant sees the horizon it must wait behind, and
+     * dispatch instants stay at least RATE_LIMIT_INTERVAL_SEC apart, while
+     * a caller arriving after the horizon has passed (elapsed >= interval)
+     * dispatches immediately. The field is a single float word: one
+     * assignment, no await between the read and the publish, so it needs
+     * no in-generator flag.
      *
      * [phlix-omdb-025] Best-effort, per-instance pacing — NOT quota
-     * protection: the 0.25s floor is measured against THIS object's last
-     * dispatch ({@see self::$lastRequestTimestamp}) alone. Other worker
+     * protection: the 0.25s floor is measured against THIS object's pacer
+     * word ({@see self::$lastRequestTimestamp}) alone. Other worker
      * processes, sibling client instances, and any out-of-band script using
      * the same API key run uncoordinated — N workers multiply the effective
      * call rate, while OMDb's daily allowance is one shared budget across
@@ -1788,13 +1806,17 @@ final class OmdbApi
      */
     private function enforceRateLimit(): void
     {
-        $elapsed = $this->clock() - $this->lastRequestTimestamp;
-        if ($elapsed < self::RATE_LIMIT_INTERVAL_SEC) {
-            $sleep = self::RATE_LIMIT_INTERVAL_SEC - $elapsed;
+        // Reserve-before-yield [phlix-omdb-004]: the horizon publish below
+        // runs with no await in its path, so it is synchronous with entry —
+        // a second entrant can never observe the pre-reservation word.
+        $now = $this->clock();
+        $slot = max($this->lastRequestTimestamp, $now);
+        $this->lastRequestTimestamp = $slot + self::RATE_LIMIT_INTERVAL_SEC;
+
+        $sleep = $slot - $now;
+        if ($sleep > 0.0) {
             ($this->timerSleep)($sleep);
         }
-
-        $this->lastRequestTimestamp = $this->clock();
     }
 
     /**
