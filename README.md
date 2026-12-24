@@ -94,6 +94,20 @@ by its own install. For local development and tests, run a full
 `composer install` (dev dependencies included) as shown in
 [Running tests locally](#running-tests-locally).
 
+**The async arm's Fiber coverage is dev-generation venue, not production
+proof (as of 2026-12-24):** CI exercises the async transport's Fiber paths
+against this repo's lock generation — `workerman/workerman ^4.0` (locked
+v4.2.2) and `workerman/http-client ^1.0` (locked v1.0.11) — while the host
+pins `workerman/workerman ~5.1` (locked v5.2.4) and `workerman/http-client
+^3.1` (locked v3.1.4). The green async-arm tests therefore prove behavior on
+a package generation the production host never loads: venue, not production
+proof. They also do not decide shipped behavior — per Exception 10 (the
+blocking-cURL posture under [Features](#features)), production traffic on
+the Swoole host rides the bounded blocking cURL arm, where the Fiber paths
+these tests cover never run. The larger alternative — a CI matrix leg that
+installs the host's generations and exercises the async arm against them —
+was considered and declined; this note is the recorded gap.
+
 ## Settings
 
 `plugin.json` is the canonical source for these settings; each label and
