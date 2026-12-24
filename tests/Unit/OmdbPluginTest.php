@@ -633,9 +633,13 @@ final class OmdbPluginTest extends TestCase
     }
 
     /**
-     * A real OMDb episode body (Breaking Bad S02E01, tt0959621): what an
-     * episode tt id looks like on the wire — no Ratings array, and the
-     * episode-only Series/Season/Episode members.
+     * An episode-shaped OMDb body (Breaking Bad S02E01 in form, an
+     * episode tt id like tt0959621): what an episode response looks
+     * like on the wire — no Ratings array, and the episode-only
+     * Series/Season/Episode members. Values are shaped for the map,
+     * not transcribed from a live body, and are internally consistent:
+     * the bare Year is the year the Released date falls in, and the
+     * Director is a placeholder, not a credited filmmaker.
      *
      * @return array<string, mixed>
      */
@@ -646,10 +650,10 @@ final class OmdbPluginTest extends TestCase
             'Title' => 'Seven Thirty-Seven',
             'Year' => '2008',
             'Rated' => 'TV-MA',
-            'Released' => '22 Feb 2009',
+            'Released' => '05 Mar 2008',
             'Runtime' => '47 min',
             'Genre' => 'Crime, Drama, Thriller',
-            'Director' => 'Andrew Stanton',
+            'Director' => 'Jane Doe',
             'Writer' => 'Vince Gilligan',
             'Actors' => 'Bryan Cranston, Anna Gunn, Aaron Paul',
             'Plot' => "Disgruntled over his father's diagnosis, Walt decides to take action.",
