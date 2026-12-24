@@ -482,9 +482,17 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
      * [phlix-omdb-002] Year-hint truth: OMDb documents its `y=` parameter as a
      * disambiguator for the single-title lookup only, so search results are
      * NOT guaranteed to be year-filtered. Every row handed back therefore
-     * carries the upstream `year` (and `type`): the interface shape allows the
-     * extra keys, and the README's "match the returned year" instruction is
-     * only satisfiable while they cross this boundary.
+     * carries the upstream `year` (and `type`) as ADVISORY extras: the
+     * canonical shared search-row contract documents {id, title, ...} with NO
+     * extras allowance, so host consumers are not required to read them and a
+     * consumer that binds only `id` breaks nothing. The README's "match the
+     * returned year" instruction is satisfiable only while they cross this
+     * boundary. [S-omdb-023, omdb-023] the API layer additionally ranks
+     * Year-prefix matches ahead of a mismatched raw first row when the
+     * options carry an int year, so a first-row binding lands on the hinted
+     * year whenever page 1 carries one. Widening the canonical @return to
+     * allow these extras (and year int-or-null) is an owner-gated
+     * phlix-shared proposal, banked as a closeout report row.
      *
      * @param string $query Free-text query (e.g., a title parsed from a filename)
      * @param array<string, mixed> $options Optional hints; ONLY 'year' (int)

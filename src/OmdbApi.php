@@ -610,6 +610,18 @@ final class OmdbApi
      * year-filtered, so callers needing a strict filter must match the
      * returned `year` field themselves.
      *
+     * [S-omdb-023, omdb-023] Year-match defense on top of that truth: when
+     * a hint is present, rows whose `year` PREFIX-matches it are ranked
+     * ahead of the raw first row — a STABLE partition: the shortlist stays
+     * the same set, the order inside each group is untouched, and a
+     * non-matching row is never dropped, it only falls behind every match.
+     * The host consultation binds the FIRST returned row and performs no
+     * year comparison of its own, so a common-title collision whose page-1
+     * leader carries the wrong year used to persist the wrong imdb id;
+     * after the ranking, $hits[0] takes a wrong id only when page 1 carries
+     * no year-prefixed row at all. Strict filtering stays the caller's own
+     * job — the ranking is a defense, not a filter.
+     *
      * [phlix-omdb-026] Page-1-only truth: OMDb paginates `s=` responses and
      * this call builds no page parameter, so the list returned is the FIRST
      * PAGE only (typically 10-20 entries) — a common title can have hundreds
@@ -700,6 +712,31 @@ final class OmdbApi
                 'year'    => self::rowField($result['Year'] ?? null),
                 'type'    => self::rowField($result['Type'] ?? null),
             ];
+        }
+
+        // [S-omdb-023, omdb-023] Year-match defense: with an int hint the
+        // shortlist is STABLY partitioned so rows whose `year` PREFIX-matches
+        // the hint lead the list (a series-range year like "2010–2015"
+        // counts — the prefix is what the hint can honestly arbiter). The
+        // host consult binds $hits[0] and compares no year of its own, so a
+        // wrong-year page-1 leader used to pin the wrong tt id; after the
+        // partition $hits[0] carries the hinted year whenever page 1 holds
+        // one. Nothing is dropped and nothing inside a group moves: a
+        // non-matching row only falls behind every match. Without a hint the
+        // list is returned exactly as parsed.
+        if ($year !== null) {
+            $hint = (string) $year;
+            $yearMatches = [];
+            $yearOthers = [];
+            foreach ($items as $item) {
+                if (str_starts_with($item['year'], $hint) === true) {
+                    $yearMatches[] = $item;
+                } else {
+                    $yearOthers[] = $item;
+                }
+            }
+
+            $items = array_merge($yearMatches, $yearOthers);
         }
 
         return $items;

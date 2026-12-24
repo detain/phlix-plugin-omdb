@@ -396,6 +396,28 @@ final class OmdbPluginTest extends TestCase
     }
 
     /**
+     * [S-omdb-023, omdb-023] End-to-end through the plugin boundary: the
+     * host consult forwards options['year'] and binds $hits[0] without any
+     * year comparison of its own, so when the upstream page-1 leader carries
+     * a contradicting year, the rows the plugin hands back must already be
+     * ranked — $results[0]['id'] is the hinted-year tt id, and the
+     * contradicting row stays in the list, demoted.
+     */
+    public function test_search_options_year_rank_the_matching_row_first_for_the_host_binding(): void
+    {
+        $plugin = $this->makeConfiguredPluginWithSearch([
+            ['imdb_id' => 'tt0957970', 'title' => 'Inception', 'year' => '2015', 'type' => 'movie'],
+            ['imdb_id' => 'tt1375666', 'title' => 'Inception', 'year' => '2010', 'type' => 'movie'],
+        ]);
+
+        $results = $plugin->search('Inception', ['year' => 2010]);
+
+        $this->assertSame('tt1375666', $results[0]['id'], '$hits[0] must land the hinted year');
+        $this->assertCount(2, $results, 'a defense ranks, never filters');
+        $this->assertSame('tt0957970', $results[1]['id']);
+    }
+
+    /**
      * Consequence: search() returns empty when API returns no results.
      */
     public function test_search_returns_empty_when_no_results(): void

@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Plugins\Metadata\Omdb\Tests;
 
 use Phlix\Plugins\Metadata\Omdb\OmdbApi;
+use Phlix\Plugins\Metadata\Omdb\OmdbPlugin;
 use Phlix\Plugins\Metadata\Omdb\Tests\Support\OmdbCapturingLogger;
 use Phlix\Plugins\Metadata\Omdb\Tests\Support\OmdbFakeHttpClient;
 use PHPUnit\Framework\TestCase;
@@ -645,6 +646,113 @@ final class OmdbApiTest extends TestCase
             ['imdb_id' => 'tt1375666', 'title' => 'Inception', 'year' => '2010', 'type' => 'movie'],
             ['imdb_id' => 'tt0816692', 'title' => 'Interstellar', 'year' => '2014', 'type' => 'movie'],
         ], $result);
+    }
+
+    /**
+     * [S-omdb-023, omdb-023] Year-match defense, stated as the host's own
+     * binding: PluginSourceConsultation forwards options['year'] and takes
+     * $hits[0] with no year comparison of its own. A common-title collision
+     * whose page-1 LEADER carries the wrong year used to pin that wrong tt
+     * id (and its ratings) onto the media item. With an int hint the
+     * shortlist is partitioned so a Year-prefix match leads — the first
+     * element of the returned list IS the hinted-year row whenever page 1
+     * carries one.
+     */
+    public function test_search_year_hint_ranks_a_prefix_matching_row_ahead_of_the_raw_first_row(): void
+    {
+        $data = [
+            'Response' => 'True',
+            'Search' => [
+                // The page-1 leader is the WRONG title for the hint.
+                ['imdbID' => 'tt0957970', 'Title' => 'Inception', 'Year' => '2015', 'Type' => 'movie'],
+                ['imdbID' => 'tt1375666', 'Title' => 'Inception', 'Year' => '2010', 'Type' => 'movie'],
+            ],
+        ];
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
+
+        $hits = $api->search('Inception', 2010);
+
+        $this->assertCount(2, $hits, 'the ranking is a defense, never a filter');
+        $this->assertSame('tt1375666', $hits[0]['imdb_id'], '$hits[0] must land the hinted year');
+        $this->assertSame('tt0957970', $hits[1]['imdb_id'], 'the contradicting row survives, demoted');
+    }
+
+    /**
+     * [S-omdb-023] The partition is STABLE: the shortlist keeps exactly the
+     * same rows and the relative order inside each group is untouched — a
+     * hint may only move matching rows ahead of contradicting ones, never
+     * reorder within a group and never drop a row.
+     */
+    public function test_search_year_ranking_is_a_stable_partition_that_drops_nothing(): void
+    {
+        $rows = [
+            ['imdbID' => 'tt0000001', 'Title' => 'Alpha', 'Year' => '2014', 'Type' => 'movie'],
+            ['imdbID' => 'tt0000002', 'Title' => 'Bravo', 'Year' => '2010', 'Type' => 'movie'],
+            ['imdbID' => 'tt0000003', 'Title' => 'Charlie', 'Year' => '2010', 'Type' => 'movie'],
+            ['imdbID' => 'tt0000004', 'Title' => 'Delta', 'Year' => 'N/A', 'Type' => 'movie'],
+        ];
+        $data = ['Response' => 'True', 'Search' => $rows];
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
+
+        $hits = $api->search('whatever', 2010);
+
+        $this->assertSame(
+            ['tt0000002', 'tt0000003', 'tt0000001', 'tt0000004'],
+            array_column($hits, 'imdb_id'),
+            'matches lead in their own order; non-matches follow in theirs'
+        );
+        $this->assertSame(
+            ['tt0000001', 'tt0000002', 'tt0000003', 'tt0000004'],
+            array_column($api->search('whatever'), 'imdb_id'),
+            'without a hint the parsed order is returned untouched'
+        );
+    }
+
+    /**
+     * [S-omdb-023] A PREFIX match, not an equality match: OMDb ships a
+     * series row's Year as a range ("2010–2015"), and that row is the
+     * hinted-year row of a series search — equality would demote the one
+     * candidate the hint actually names.
+     */
+    public function test_search_year_prefix_match_covers_a_series_range_year(): void
+    {
+        $data = [
+            'Response' => 'True',
+            'Search' => [
+                ['imdbID' => 'tt1111111', 'Title' => 'The Office', 'Year' => '2009', 'Type' => 'movie'],
+                ['imdbID' => 'tt2222222', 'Title' => 'The Office', 'Year' => '2010–2015', 'Type' => 'series'],
+            ],
+        ];
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
+
+        $hits = $api->search('The Office', 2010);
+
+        $this->assertSame('tt2222222', $hits[0]['imdb_id']);
+    }
+
+    /**
+     * [S-omdb-023, omdb-050] Honesty tripwire on the row-shape contract:
+     * the shared/dev-stub canonical search row documents {id, title, ...}
+     * with NO extras allowance, so the docblock may not claim "the interface
+     * shape allows the extra keys" — the extras are advisory and host
+     * consumers are not required to read them. Re-wording back to the false
+     * permission claim reddens this.
+     */
+    public function test_search_row_shape_docblock_states_the_extras_as_advisory_not_a_permission(): void
+    {
+        $doc = (new \ReflectionMethod(OmdbPlugin::class, 'search'))->getDocComment();
+        $this->assertIsString($doc, 'OmdbPlugin::search must keep a docblock');
+        $this->assertStringNotContainsString(
+            'the interface shape allows',
+            $doc,
+            'the canonical contract carries no extras allowance — the old claim was false to it'
+        );
+        $this->assertStringContainsString('ADVISORY', $doc, 'the extras must be named advisory');
+        $this->assertStringContainsString(
+            'not required to read them',
+            $doc,
+            'the docblock must state that host consumers are not required to read the extras'
+        );
     }
 
     public function test_get_by_imdb_id_returns_null_on_null_response(): void
