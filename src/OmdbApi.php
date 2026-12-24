@@ -342,7 +342,10 @@ final class OmdbApi
     private int $overLimitCooldownUntil = 0;
 
     /**
-     * Sleep function for rate-limit delays.
+     * Sleep function for the rate-limit delay ({@see enforceRateLimit()})
+     * and both wait spins that yield through this one choke: the transport
+     * wait {@see waitForResponse()} and the [phlix-omdb-011] single-flight
+     * join {@see awaitInflight()}.
      *
      * @var \Closure(float): void
      */
@@ -402,10 +405,12 @@ final class OmdbApi
     private \Closure $curlTransport;
 
     /**
-     * Monotonic-seconds seam behind the {@see waitForResponse()} deadline.
-     * Defaults to the same hrtime source the rate limiter uses; tests
-     * substitute a fast-forwarding clock so the time bound is assertable
-     * deterministically without an 11-second wall [phlix-omdb-018].
+     * Monotonic-seconds seam behind the {@see waitForResponse()} and
+     * {@see awaitInflight()} deadlines. Defaults to the same hrtime source
+     * the rate limiter uses; tests substitute a fast-forwarding clock so
+     * both time bounds are assertable deterministically without an
+     * 11-second wall [phlix-omdb-018] — the join-deadline test rides this
+     * same seam for exactly that reason.
      *
      * @var \Closure(): float
      * @internal Tests only.
