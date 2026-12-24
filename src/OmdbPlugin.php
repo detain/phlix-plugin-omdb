@@ -75,6 +75,18 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
         . 'outbound requests and their credentials can be intercepted in transit';
 
     /**
+     * [PG-196] Warning naming the settings whose stored type failed
+     * translation. [phlix-omdb-014] A constant because the text now travels
+     * two paths — the immediate configure() log when a real logger is
+     * already wired, and the onEnable() replay when configure() ran against
+     * a NullLogger — and the two must never drift apart. Key NAMES only:
+     * a mistyped api_key value is still a secret, whatever shape it
+     * arrived in.
+     */
+    private const REJECTED_KEYS_WARNING = 'OMDb ignored settings with the wrong value type and used '
+        . 'the defaults instead; correct these settings in the OMDb plugin configuration';
+
+    /**
      * [OMB-11] Registrable domains OMDb serves poster art from. A Poster
      * host must equal one of these or be a subdomain of one (dot-bounded,
      * so 'evilmedia-amazon.com' never matches). m.media-amazon.com is the
@@ -135,11 +147,25 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
     /**
      * [phlix-omdb-017] Response cache + cooldown snapshot handed from a
      * discarded self-built transport to the one that replaces it; consumed
-     * (and cleared) by the next ensureApi() build.
+     * (and cleared) by the next ensureApi() build. [phlix-omdb-014] A
+     * configure() that leaves the plugin without an API key drops it
+     * immediately — ensureApi() can never prime a carry there is no key to
+     * build a transport for, so holding it would pin a discarded transport's
+     * whole validated cache in a "not configured" plugin.
      *
      * @var array{api_key: string, cache: array<string, array<string, mixed>>, cooldown_until: int}|null
      */
     private ?array $pendingCarry = null;
+
+    /**
+     * [phlix-omdb-014] [PG-196] rejected-key names latched by configure()
+     * when the live logger was still a NullLogger (host order: configure
+     * before onEnable); replayed once through the container logger by
+     * onEnable() and cleared. Null when nothing is pending.
+     *
+     * @var list<string>|null
+     */
+    private ?array $pendingRejectedKeysWarning = null;
 
     /**
      * [phlix-omdb-019] Monotonic instant of the last TLS opt-out warning;
@@ -176,11 +202,28 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
         // stored type failed translation landed on its fail-safe default and
         // is named here. Only key NAMES are logged — a mistyped api_key value
         // is still a secret, whatever shape it arrived in.
-        if ($this->settings->rejectedKeys !== []) {
-            $this->logger?->warning('OMDb ignored settings with the wrong value type and used the defaults instead; '
-                . 'correct these settings in the OMDb plugin configuration', [
-                'keys' => $this->settings->rejectedKeys,
-            ]);
+        //
+        // [phlix-omdb-014] Lifecycle truth: the host configures BEFORE
+        // onEnable() resolves the container logger, so the logger wired at
+        // this moment is routinely still a NullLogger — a warning into it is
+        // silence and the operator never learns which settings were ignored.
+        // When that is the resolved logger, latch the names instead;
+        // onEnable() replays them once through the logger that actually
+        // reaches the host log. The latch always mirrors the LATEST
+        // configure: a clean re-configure clears a stale drift report, and
+        // once a real logger is wired the warning goes out immediately and
+        // no latch is kept.
+        if ($this->logger === null || $this->logger instanceof NullLogger) {
+            $this->pendingRejectedKeysWarning = $this->settings->rejectedKeys === []
+                ? null
+                : $this->settings->rejectedKeys;
+        } else {
+            $this->pendingRejectedKeysWarning = null;
+            if ($this->settings->rejectedKeys !== []) {
+                $this->logger->warning(self::REJECTED_KEYS_WARNING, [
+                    'keys' => $this->settings->rejectedKeys,
+                ]);
+            }
         }
 
         // [M-OMDB-06] + [phlix-omdb-017] Transport rebuild policy: a
@@ -208,6 +251,21 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
                 $this->api = null;
                 $this->apiSelfBuilt = false;
             }
+        }
+
+        // [phlix-omdb-014] A carry snapshot exists to be primed into the NEXT
+        // transport by ensureApi() — and ensureApi() returns null before it
+        // can prime anything when no API key is configured. So a configure()
+        // whose merged settings lack the key ('not configured' in either of
+        // the two shapes [M-OMDB-19 law, PG-082] recognises: null or '')
+        // must drop any staged carry immediately: it is the whole validated
+        // cache of a discarded transport — megabytes of response body —
+        // resident in a plugin that can never consume it, surviving until an
+        // unrelated onDisable or process death. Same zero-residency law
+        // onDisable() applies to the same material, enforced at the moment
+        // the consumer becomes impossible instead of at the next teardown.
+        if ($this->settings->apiKey === null || $this->settings->apiKey === '') {
+            $this->pendingCarry = null;
         }
     }
 
@@ -240,6 +298,21 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
             } catch (\Throwable) {
                 $this->logger = new NullLogger();
             }
+        }
+
+        // [phlix-omdb-014] Replay the drift latched by a configure() that
+        // ran against a NullLogger — the host log exists now, so the
+        // operator's boundary-drift report reaches it. Names only, the same
+        // law as the immediate path. The latch is consumed BEFORE logging
+        // and unconditionally: onEnable is a one-shot loader step, so a
+        // pending warning must never survive to be replayed a second time
+        // (and if the container yielded only another NullLogger, the
+        // replay is silence either way — holding the names would just
+        // re-create the leak this step closes).
+        if ($this->pendingRejectedKeysWarning !== null) {
+            $pendingKeys = $this->pendingRejectedKeysWarning;
+            $this->pendingRejectedKeysWarning = null;
+            $this->logger?->warning(self::REJECTED_KEYS_WARNING, ['keys' => $pendingKeys]);
         }
 
         // Wire-only: construct the transport if a key is already present.

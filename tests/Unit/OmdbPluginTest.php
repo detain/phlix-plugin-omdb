@@ -847,6 +847,78 @@ final class OmdbPluginTest extends TestCase
         $this->assertSame(2, $fetches, 'the post-disable read must refetch upstream, never serve smuggled material');
     }
 
+    /**
+     * [phlix-omdb-014] Zero residency extended to the configure path: a
+     * staged carry is response material only while a key exists to consume
+     * it. Warm a real cache body, stage the snapshot with a key change, then
+     * configure merged settings WITHOUT the key — ensureApi() can never
+     * prime it there, so the snapshot (up to megabytes of validated bodies)
+     * must be dropped at that moment, not held in a "not configured" plugin
+     * until an unrelated teardown.
+     */
+    public function test_configure_without_api_key_drops_a_staged_carry(): void
+    {
+        $fetches = 0;
+        $counter = static function (string $url) use (&$fetches): array {
+            $fetches++;
+
+            return ['Response' => 'True', 'Title' => 'Inception'];
+        };
+        $noSleep = static function (float $seconds): void {
+        };
+
+        $plugin = new OmdbPlugin(new OmdbSettings(enabled: true, apiKey: 'first_key'));
+        $ensure = new \ReflectionMethod(OmdbPlugin::class, 'ensureApi');
+        $warm = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $warm);
+
+        (new \ReflectionProperty(OmdbApi::class, 'jsonFetcher'))->setValue($warm, $counter);
+        (new \ReflectionProperty(OmdbApi::class, 'timerSleep'))->setValue($warm, $noSleep);
+        $this->assertSame('Inception', $plugin->getDetails('tt1375666')['title'] ?? null);
+        $this->assertSame(1, $fetches);
+
+        // Key change: the warm transport is discarded and its snapshot —
+        // carrying the live cache body — is staged.
+        $plugin->configure(['enabled' => true, 'api_key' => 'second_key']);
+        $carry = new \ReflectionProperty(OmdbPlugin::class, 'pendingCarry');
+        $staged = $carry->getValue($plugin);
+        if (!is_array($staged)) {
+            $this->fail('the discard must stage the carry snapshot');
+        }
+        $this->assertNotSame(
+            [],
+            $staged['cache'],
+            'the staged snapshot must actually hold a response body for the clear to prove anything'
+        );
+
+        // Merged settings without the key: the plugin is "not configured"
+        // and no transport will ever prime this carry — drop it now.
+        $plugin->configure(['enabled' => true]);
+        $this->assertNull(
+            $carry->getValue($plugin),
+            'configure() without an API key must drop a staged carry immediately'
+        );
+
+        // The empty-string shape counts the same way (PG-082: null and ''
+        // are the two un-configured shapes). A transport has to exist again
+        // before a discard can stage anything: the clear above left the
+        // plugin without one, so re-wire, stage afresh, then clear by ''.
+        $plugin->configure(['enabled' => true, 'api_key' => 'third_key']);
+        $rewired = $ensure->invoke($plugin);
+        $this->assertInstanceOf(OmdbApi::class, $rewired);
+        $plugin->configure(['enabled' => true, 'api_key' => 'fourth_key']);
+        $this->assertIsArray(
+            $carry->getValue($plugin),
+            'a key change after a re-wire must stage the carry again'
+        );
+
+        $plugin->configure(['enabled' => true, 'api_key' => '']);
+        $this->assertNull(
+            $carry->getValue($plugin),
+            'a cleared (empty-string) key must drop a staged carry too'
+        );
+    }
+
     // -------------------------------------------------------------------------
     // onEnable logger resolution
     // -------------------------------------------------------------------------
@@ -1810,6 +1882,88 @@ final class OmdbPluginTest extends TestCase
 
         $this->assertSame([], $logger->records);
         $this->assertSame(3600, $plugin->getSettings()->cacheTtlSeconds);
+    }
+
+    /**
+     * [phlix-omdb-014] Lifecycle truth: the host order is configure() BEFORE
+     * onEnable(), so the drift warning fires while the plugin still holds a
+     * NullLogger — into the void. The names must latch and onEnable() must
+     * replay them once through the container logger, with the same text and
+     * the same names-only context the immediate path uses.
+     */
+    public function test_configure_then_enable_replays_the_rejected_keys_warning(): void
+    {
+        $containerLogger = new OmdbCapturingLogger();
+        $plugin = new OmdbPlugin();
+
+        // NullLogger at configure time: nothing reaches any sink yet, but
+        // the names are latched rather than swallowed.
+        $plugin->configure(['enabled' => true, 'api_key' => 'k', 'cache_ttl_seconds' => 'not-a-number']);
+        $latch = new \ReflectionProperty(OmdbPlugin::class, 'pendingRejectedKeysWarning');
+        $this->assertSame(['cache_ttl_seconds'], $latch->getValue($plugin));
+
+        $plugin->onEnable($this->makeContainer($containerLogger));
+
+        $this->assertCount(1, $containerLogger->records);
+        [$level, $message, $context] = $containerLogger->records[0];
+        $this->assertSame(\Psr\Log\LogLevel::WARNING, $level);
+        $this->assertSame('OMDb ignored settings with the wrong value type and used the defaults instead; correct these settings in the OMDb plugin configuration', $message);
+        $this->assertSame(['cache_ttl_seconds'], $context['keys']);
+        $this->assertStringNotContainsString('not-a-number', serialize($containerLogger->records));
+
+        // The latch is consumed by the replay: onEnable is one-shot and a
+        // re-run must never double-report the same drift.
+        $this->assertNull($latch->getValue($plugin), 'the replay must clear the latch');
+        $plugin->onEnable($this->makeContainer($containerLogger));
+        $this->assertCount(1, $containerLogger->records, 'a consumed latch must not replay twice');
+    }
+
+    /**
+     * [phlix-omdb-014] The latch always mirrors the LATEST configure: a
+     * clean re-configure (no rejected keys) clears a pending drift report,
+     * so onEnable never replays a warning about settings the operator has
+     * since fixed.
+     */
+    public function test_clean_reconfigure_clears_a_pending_drift_latch(): void
+    {
+        $containerLogger = new OmdbCapturingLogger();
+        $plugin = new OmdbPlugin();
+
+        $plugin->configure(['enabled' => true, 'api_key' => 'k', 'cache_ttl_seconds' => 'not-a-number']);
+        $latch = new \ReflectionProperty(OmdbPlugin::class, 'pendingRejectedKeysWarning');
+        $this->assertSame(['cache_ttl_seconds'], $latch->getValue($plugin));
+
+        $plugin->configure(['enabled' => true, 'api_key' => 'k', 'cache_ttl_seconds' => 3600]);
+        $this->assertNull($latch->getValue($plugin), 'a clean configure must clear a stale drift latch');
+
+        $plugin->onEnable($this->makeContainer($containerLogger));
+
+        // TLS verification stays on, so onEnable's own wire step is silent
+        // too: a cleared latch must produce no records at all.
+        $this->assertSame([], $containerLogger->records);
+    }
+
+    /**
+     * [phlix-omdb-014] With a real logger already wired, configure() warns
+     * immediately and keeps no latch — the replay path must not double-log
+     * what the operator already received.
+     */
+    public function test_configure_with_a_real_logger_warns_immediately_without_latching(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $plugin = new OmdbPlugin(logger: $logger);
+
+        $plugin->configure(['enabled' => true, 'api_key' => 'k', 'cache_ttl_seconds' => 'not-a-number']);
+
+        $this->assertCount(1, $logger->records);
+        $this->assertNull(
+            (new \ReflectionProperty(OmdbPlugin::class, 'pendingRejectedKeysWarning'))->getValue($plugin),
+            'an immediate warning must not also latch'
+        );
+
+        $plugin->onEnable($this->makeContainer(new OmdbCapturingLogger()));
+
+        $this->assertCount(1, $logger->records, 'onEnable must not replay an already-delivered warning');
     }
 
     // -------------------------------------------------------------------------
