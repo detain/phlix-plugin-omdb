@@ -1104,10 +1104,21 @@ final class OmdbApi
 
             // [S-omdb-005] An error with no response ever arriving is the
             // connect/TLS/DNS class the failure counter counts; a local
-            // refusal (redirect/oversize/non-JSON) rode a live route — the
-            // success callback already reset the run.
+            // refusal (oversize/non-JSON) rode a live route — the success
+            // callback already reset the run. The redirect-cap refusal is
+            // the one live-route shape that never touches that callback:
+            // max=0 makes the vendored client's guardMax() throw AFTER the
+            // 3xx response arrived, and Client.php routes the throw
+            // straight to this arm (see the redirect kill-out above), so
+            // the message is the only signal here that the route spoke.
             if ($state['reached'] === false) {
-                $this->noteTransportFailure($url);
+                if (self::isRedirectCapRefusal($errorMessage) === true) {
+                    // The 3xx did answer: alive route, so break the run
+                    // exactly as the success callback would have.
+                    $this->consecutiveTransportFailures = 0;
+                } else {
+                    $this->noteTransportFailure($url);
+                }
             }
 
             return null;
@@ -1533,8 +1544,13 @@ final class OmdbApi
 
     /**
      * [S-omdb-005] Count one consecutive transport failure — the connect/
-     * TLS/DNS class only: the cURL error arm, the async error callback when
-     * no response ever arrived, and the never-responded backstop. One or two
+     * TLS/DNS class only: the cURL error arm when no response code came
+     * back at all, the async error callback when no response ever arrived,
+     * and the never-responded backstop. A live-route refusal on either arm
+     * — an oversize body, or the guardMax redirect cap the vendored client
+     * delivers through the error callback without the success callback ever
+     * running — breaks the run instead: the route answered, and the counter
+     * is not about answered routes. One or two
      * dropped round trips are network weather and keep their old shape (one
      * warning, null to the caller, no cooldown); the third in a row says the
      * endpoint is unreachable and every further dispatch is a wasted worker
@@ -1560,6 +1576,23 @@ final class OmdbApi
                 . ' consecutive connect/TLS/DNS failures); short bounded cooldown armed',
             $url,
         );
+    }
+
+    /**
+     * [S-omdb-005] Recognise the guardMax redirect-cap refusal on the async
+     * arm. max=0 makes the vendored client throw from inside its own success
+     * handler (Request.php guardMax), and Client.php catches that throw and
+     * calls the error callback directly — so this shape reaches the error
+     * arm with `reached === false` even though a 3xx response DID arrive.
+     * The thrown message is the only signal available at the sink, and it
+     * is stable text from the vendored client (the repo's own fake models
+     * the same shape). A refusal by message prefix is deliberately narrow:
+     * connect/TLS/DNS errors never carry it, and any other error text keeps
+     * flowing the counted class.
+     */
+    private static function isRedirectCapRefusal(string $errorMessage): bool
+    {
+        return str_starts_with($errorMessage, 'Too many redirects');
     }
 
     /**
@@ -1872,9 +1905,18 @@ final class OmdbApi
                 'error' => $this->redactSecrets($result['error']),
             ]);
 
-            // [S-omdb-005] No response arrived: connect/TLS/DNS class —
-            // count it toward the consecutive-failure cooldown.
-            $this->noteTransportFailure($url);
+            // [S-omdb-005] Count only the connect class: a transport error
+            // with NO response code at all means nothing ever answered. An
+            // error that carries a status (the oversize abort — libcurl
+            // reads RESPONSE_CODE before the write-callback abort lands)
+            // rode a live route, and the async arm treats that same event
+            // as one; the both-arms-symmetric law says break the run here
+            // instead of counting it.
+            if (($result['status'] ?? 0) === 0) {
+                $this->noteTransportFailure($url);
+            } else {
+                $this->consecutiveTransportFailures = 0;
+            }
 
             return null;
         }

@@ -4272,7 +4272,10 @@ final class OmdbApiTest extends TestCase
         try {
             for ($i = 0; $i < 5; $i++) {
                 $this->assertNull($api->getByImdbId('tt1375666'));
-                $this->assertFalse($api->isOverLimitCoolingDown(), 'the broken run stays under the threshold (dispatch ' . ($i + 1) . ')');
+                $this->assertFalse(
+                    $api->isOverLimitCoolingDown(),
+                    'the broken run stays under the threshold (dispatch ' . ($i + 1) . ')',
+                );
             }
         } finally {
             \Workerman\Worker::$eventLoopClass = $original;
@@ -4299,7 +4302,10 @@ final class OmdbApiTest extends TestCase
             $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
         }
 
-        $this->assertTrue($api->isOverLimitCoolingDown(), 'three inline connection-refused errors arm the failure cooldown');
+        $this->assertTrue(
+            $api->isOverLimitCoolingDown(),
+            'three inline connection-refused errors arm the failure cooldown',
+        );
 
         $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
         $this->assertGreaterThanOrEqual(time() + 58, $until);
@@ -4312,6 +4318,85 @@ final class OmdbApiTest extends TestCase
         $this->assertStringContainsString('transport unreachable', $logger->records[3][1]);
         $this->assertSame('info', $logger->records[4][0]);
         $this->assertStringNotContainsString(self::CANARY_KEY, serialize($logger->records));
+    }
+
+    /**
+     * [S-omdb-005 fix r1] The redirect-cap refusal is a LIVE-route event on
+     * the async arm even though it arrives through the error callback: the
+     * vendored client's guardMax() throws after the 3xx answered, so the
+     * run must break there exactly as it does on the sync arm. Two connect
+     * errors, a redirect refusal, two more connect errors never reach the
+     * threshold — without the reset the third error would arm a cooldown
+     * announced as an unreachable endpoint.
+     */
+    public function test_async_redirect_cap_refusal_breaks_the_transport_failure_run(): void
+    {
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, null);
+        $this->neutralizeRateLimitSleep($api);
+
+        $refused = new OmdbFakeHttpClient();
+        $redirected = OmdbFakeHttpClient::redirectingTo('http://evil.example/steal');
+
+        $this->injectClient($api, $refused);
+        $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
+
+        $this->injectClient($api, $redirected);
+        $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertFalse($api->isOverLimitCoolingDown(), 'the guardMax refusal is not a connect failure');
+
+        $this->injectClient($api, $refused);
+        $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
+        $this->assertNull($this->dispatchOnFiberLoop($api, fn(): ?array => $api->getByImdbId('tt1375666')));
+
+        $this->assertFalse(
+            $api->isOverLimitCoolingDown(),
+            'the run restarted at the refusal — two after it stay under the threshold',
+        );
+    }
+
+    /**
+     * [S-omdb-005 fix r1] The sync arm counts the connect class only: an
+     * oversize abort carries a response status (the route answered), so it
+     * breaks the run like its async twin instead of counting toward the
+     * cooldown. Three oversize aborts alone never arm, and they reset a
+     * pending run of two connect failures.
+     */
+    public function test_sync_oversize_abort_breaks_the_transport_failure_run(): void
+    {
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, null);
+        $this->neutralizeRateLimitSleep($api);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+
+        $script = ['fail', 'fail', 'oversize', 'oversize', 'oversize', 'fail', 'fail'];
+        $calls = 0;
+        $seam->setValue($api, static function (string $url) use (&$calls, $script): array {
+            switch ($script[$calls++]) {
+                case 'oversize':
+                    return ['body' => '', 'error' => 'OMDb response exceeds size cap', 'status' => 200];
+
+                default:
+                    return ['body' => '', 'error' => 'connect to www.omdbapi.com:443 failed', 'status' => 0];
+            }
+        });
+
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            foreach ($script as $i => $mode) {
+                $this->assertNull($api->getByImdbId('tt1375666'));
+                $this->assertFalse(
+                    $api->isOverLimitCoolingDown(),
+                    'a live-route refusal (' . $mode . ') never counts: dispatch ' . ($i + 1),
+                );
+            }
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $this->assertSame(count($script), $calls, 'nothing was ever suppressed at the gate');
     }
 
     /**
