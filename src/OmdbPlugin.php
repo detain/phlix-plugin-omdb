@@ -61,6 +61,11 @@ use Psr\Log\NullLogger;
  */
 final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, MetadataSourceInterface
 {
+    // [S-omdb-007] The sanitize law lives in the shared FieldSanitizer trait
+    // so the OmdbApi::search() parse boundary runs the SAME choke instead of
+    // a second drifting copy; S-omdb-027 widens the pattern there.
+    use FieldSanitizer;
+
     /**
      * Canonical source name used in the host priority map.
      */
@@ -102,29 +107,6 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
         'ssl-images-amazon.com',
         'media-imdb.com',
     ];
-
-    /**
-     * [phlix-omdb-011] Hard byte cap for every textField() output. Genuine
-     * OMDb payloads are kilobytes at most (a full plot, a long awards
-     * rollup); a hostile or proxied body pushing megabyte strings toward
-     * host persistence/UI can only ever be junk, so the value is truncated
-     * to this bound after control sanitisation. The API transport already
-     * caps whole responses; this caps one decoded field even when the rest
-     * of the envelope looked sane.
-     */
-    private const MAX_FIELD_BYTES = 16384;
-
-    /**
-     * [phlix-omdb-011] Bytes textField() strips from upstream values:
-     * every C0 control except the newline family we keep (\t, \n, \r),
-     * DEL (0x7F), and the C1 range (U+0080-U+009F) in its canonical UTF-8
-     * encoding (\xC2\x80-\x9F). The two byte classes never collide with
-     * well-formed multi-byte sequences — C0/DEL bytes are impossible inside
-     * valid UTF-8 and \xC2[\x80-\x9F] matches only whole C1 characters — so
-     * the pass is byte-level safe and tolerates already-malformed input
-     * without corrupting it further.
-     */
-    private const CONTROL_BYTE_PATTERN = '/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]|\xC2[\x80-\x9F]/';
 
     /**
      * Whether {@see $api} was constructed by {@see ensureApi()} (true) or
@@ -533,6 +515,9 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
         // and type are guaranteed strings). Map directly — the old per-row
         // is_array/is_string re-validation double-parsed what the API layer
         // already proved.
+        // [S-omdb-007] The guarantee now extends to CLEANLINESS: ids are
+        // format-gated and row strings ride the shared FieldSanitizer choke
+        // at that boundary, so what crosses here is sanitized once, upstream.
         // [phlix-omdb-002] year and type cross the boundary with the row;
         // dropping them made the documented year-filter contract unfulfillable.
         $items = [];
@@ -712,87 +697,6 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
         }
 
         return $out;
-    }
-
-    /**
-     * Sanitize one OMDb text field for emission.
-     *
-     * OMDb signals "no value" with the literal string 'N/A'; shape-junk
-     * (array/int/bool/null from a proxied or hostile body) is equally
-     * unusable. Only genuine, non-sentinel strings pass; everything else
-     * maps to '' so the host resolver never persists 'N/A' as data.
-     * The getImages() Poster gate uses the same sentinel idiom.
-     *
-     * [OMB-13] The sentinel match is trimmed and case-folded (' N/A',
-     * 'n/a', "N/A\n" all count), but it is whole-value equality only: a
-     * genuine string that merely contains 'n/a' ('Drama, N/A', 'N/A.')
-     * passes through byte-identical, untrimmed.
-     *
-     * [phlix-omdb-011] Before the sentinel gate, every value is stripped of
-     * C0/C1 control bytes and DEL (tab/newline/carriage-return kept — see
-     * CONTROL_BYTE_PATTERN), so a smuggled control cannot shield an 'N/A'
-     * from the gate and escape sequences never reach persistence or a UI.
-     * After the gate the result is byte-capped at MAX_FIELD_BYTES; a cap
-     * landing inside a multi-byte character drops the dangling fragment so
-     * the emitted string is never broken UTF-8 (the host json_encodes it).
-     *
-     * @param array<string, mixed> $details
-     */
-    private static function textField(array $details, string $key): string
-    {
-        $value = $details[$key] ?? '';
-        if (!is_string($value)) {
-            return '';
-        }
-
-        $stripped = preg_replace(self::CONTROL_BYTE_PATTERN, '', $value);
-        if (!is_string($stripped)) {
-            // PCRE failure only happens on engine-level error; a field we
-            // cannot sanitize is exactly the junk this gate exists to stop.
-            return '';
-        }
-
-        if (strcasecmp(trim($stripped), 'N/A') === 0) {
-            return '';
-        }
-
-        return self::capField($stripped);
-    }
-
-    /**
-     * [phlix-omdb-011] Truncate to MAX_FIELD_BYTES without splitting a
-     * UTF-8 sequence. If the cut lands mid-character the whole dangling
-     * fragment (lead byte + partial continuations, at most 4 bytes) is
-     * dropped; input that was already malformed is left as the control
-     * pass found it — the cap only guarantees the bound, not validity.
-     */
-    private static function capField(string $value): string
-    {
-        if (strlen($value) <= self::MAX_FIELD_BYTES) {
-            return $value;
-        }
-
-        $cut = substr($value, 0, self::MAX_FIELD_BYTES);
-
-        $trailing = 0;
-        while ($trailing < 3 && (ord($cut[strlen($cut) - 1 - $trailing]) & 0xC0) === 0x80) {
-            $trailing++;
-        }
-
-        $lead = ord($cut[strlen($cut) - 1 - $trailing]);
-        if ($lead >= 0xC2 && $lead <= 0xF4) {
-            // Valid lead byte: does it own as many continuations as it needs?
-            $sequenceLength = match (true) {
-                $lead >= 0xF0 => 4,
-                $lead >= 0xE0 => 3,
-                default => 2,
-            };
-            if ($trailing + 1 < $sequenceLength) {
-                $cut = substr($cut, 0, strlen($cut) - ($trailing + 1));
-            }
-        }
-
-        return $cut;
     }
 
     /**

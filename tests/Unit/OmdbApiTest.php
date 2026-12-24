@@ -394,6 +394,259 @@ final class OmdbApiTest extends TestCase
         $this->assertSame('tt1375666', $result[0]['imdb_id']);
     }
 
+    /**
+     * [S-omdb-007, omdb-008] The search() parse boundary now runs the
+     * shared FieldSanitizer choke: row Title/Year/Type lose every C0/DEL/C1
+     * control byte (the kept newline family \t \n \r survives byte-
+     * identical) before they cross to the host. The old copy was
+     * is_string-only, so ESC/ANSI/C1 sequences reached host persistence,
+     * logs and TV UIs through the search path alone.
+     */
+    public function test_search_rows_pass_the_control_byte_strip_choke(): void
+    {
+        $data = [
+            'Response' => 'True',
+            'Search' => [
+                [
+                    'imdbID' => 'tt1375666',
+                    'Title' => "In\x1b[31mception\x00\xC2\x8B",
+                    'Year' => "20\x7F10\x1F",
+                    'Type' => "movi\x08e",
+                ],
+                [
+                    // The kept newline family must survive untouched.
+                    'imdbID' => 'tt0816692',
+                    'Title' => "Two\nLines\tTabbed\rReturn",
+                    'Year' => '2014',
+                    'Type' => 'movie',
+                ],
+            ],
+        ];
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
+
+        $result = $api->search('Inception');
+
+        $this->assertCount(2, $result);
+        $this->assertSame('In[31mception', $result[0]['title']);
+        $this->assertSame('2010', $result[0]['year']);
+        $this->assertSame('movie', $result[0]['type']);
+        $this->assertSame("Two\nLines\tTabbed\rReturn", $result[1]['title']);
+    }
+
+    /**
+     * [S-omdb-007, omdb-008] The same choke's MAX_FIELD_BYTES byte cap
+     * applies to search rows: a hostile 3 MiB Title emerges bounded to the
+     * documented bound (never megabytes of junk toward host persistence/UI),
+     * and a cap landing mid-character drops the dangling fragment so the
+     * emitted string stays valid UTF-8 — the boundary shares the detail
+     * path's capField law verbatim, pinned here on the search arm.
+     */
+    public function test_search_rows_are_byte_capped_at_the_documented_bound(): void
+    {
+        $character = "\u{6F22}"; // 3-byte UTF-8 sequence
+        $data = [
+            'Response' => 'True',
+            'Search' => [
+                [
+                    'imdbID' => 'tt1375666',
+                    'Title' => str_repeat('a', 3 * 1024 * 1024),
+                    'Year' => '2010',
+                    'Type' => 'movie',
+                ],
+                [
+                    'imdbID' => 'tt0816692',
+                    'Title' => str_repeat($character, 6000), // 18000 bytes; cap cuts mid-char
+                    'Year' => '2014',
+                    'Type' => 'movie',
+                ],
+            ],
+        ];
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
+
+        $result = $api->search('Inception');
+
+        $this->assertCount(2, $result);
+        $this->assertSame(16384, strlen($result[0]['title']));
+        // 16384 = 5461 full characters + 1 dangling lead byte -> dropped.
+        $this->assertSame(str_repeat($character, 5461), $result[1]['title']);
+        $this->assertNotFalse(json_encode($result[1]['title']), 'capped row title must stay valid UTF-8');
+    }
+
+    /**
+     * [S-omdb-007, omdb-030] Validated-success law at the search boundary:
+     * rows proceed ONLY on the literal `Response === 'True'`, mirroring
+     * getByImdbId's gate. A body with no Response member, or a junk one,
+     * carrying a well-formed Search list answers the empty shortlist AND
+     * announces itself through a warning (the silent [] used to be
+     * indistinguishable from "no matches" in the log stream).
+     *
+     * @param array<string, mixed> $body Unvalidated canned envelope
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('unvalidatedSearchEnvelopeProvider')]
+    public function test_search_proceeds_only_on_validated_true_response(array $body): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 0, $logger, static fn(string $url): array => $body);
+
+        $result = $api->search('Inception');
+
+        $this->assertSame([], $result, 'an unvalidated envelope never yields rows');
+        $this->assertCount(1, $logger->records, 'the refusal announces itself');
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame('warning', $level);
+        $this->assertStringContainsString('unvalidated response envelope', $message);
+        // C1 custody: the warning carries the URL only in redacted shape.
+        $this->assertStringNotContainsString(self::CANARY_KEY, (string) json_encode($context));
+        $this->assertStringContainsString('apikey=' . OmdbApi::MASKED_APIKEY, self::contextString($context, 'url'));
+    }
+
+    /**
+     * @return array<string, array{body: array<string, mixed>}>
+     */
+    public static function unvalidatedSearchEnvelopeProvider(): array
+    {
+        $rows = [['imdbID' => 'tt1375666', 'Title' => 'Inception', 'Year' => '2010', 'Type' => 'movie']];
+
+        return [
+            'Response key absent' => ['body' => ['Search' => $rows]],
+            'Response junk string' => ['body' => ['Response' => 'garbage', 'Search' => $rows]],
+            'Response true lowercase' => ['body' => ['Response' => 'true', 'Search' => $rows]],
+            'Response not a string' => ['body' => ['Response' => 1, 'Search' => $rows]],
+        ];
+    }
+
+    /**
+     * [S-omdb-007, omdb-031] imdbID carries getByImdbId's own format law
+     * (`^tt\d{7,10}$`) at the boundary: every surfaced id round-trips
+     * through the detail lookup, so a junk id can never flow to the host
+     * and fail there as an unexplained null. The 7-digit and 10-digit
+     * bounds stay admissible (same window as getByImdbId).
+     */
+    public function test_search_gates_imdb_ids_to_the_tt_shape(): void
+    {
+        $row = static fn(string $id): array => ['imdbID' => $id, 'Title' => 'X', 'Year' => '2010', 'Type' => 'movie'];
+        $data = [
+            'Response' => 'True',
+            'Search' => [
+                $row('tt1375666'),      // 7 digits — admissible
+                $row('tt1375666666'),   // 10 digits — admissible
+                $row('tt137566'),       // 6 digits — below the bound
+                $row('tt13756666666'),  // 11 digits — above the bound
+                $row('nm1375666'),      // wrong prefix
+                $row('ttabcd123'),      // non-digit run
+                $row(''),               // empty
+                $row('N/A'),            // the folded sentinel still drops
+                ['imdbID' => 1375666, 'Title' => 'X', 'Year' => '2010', 'Type' => 'movie'], // non-string
+            ],
+        ];
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
+
+        $result = $api->search('Inception');
+
+        $this->assertSame(['tt1375666', 'tt1375666666'], array_column($result, 'imdb_id'));
+    }
+
+    /**
+     * [S-omdb-007, omdb-044] The imdbID-key-ABSENT row variant OMDb really
+     * emits (untitled entries) was never fed: the shape gate must drop such
+     * a row cleanly — no error, no warning, the rest of the shortlist
+     * intact — so a future refactor to direct ['imdbID'] access cannot
+     * fatal on real upstream rows with zero test red.
+     */
+    public function test_search_drops_a_row_without_the_imdb_id_key_without_error(): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $data = [
+            'Response' => 'True',
+            'Search' => [
+                ['Title' => 'Orphan Row', 'Year' => '2020', 'Type' => 'movie'],
+                ['imdbID' => 'tt1375666', 'Title' => 'Inception', 'Year' => '2010', 'Type' => 'movie'],
+            ],
+        ];
+        $api = new OmdbApi('key', true, 0, $logger, static fn(string $url): array => $data);
+
+        $result = $api->search('Inception');
+
+        $this->assertCount(1, $result);
+        $this->assertSame('tt1375666', $result[0]['imdb_id']);
+        $this->assertSame([], $logger->records, 'a key-absent row is a shape decision, not an error');
+    }
+
+    /**
+     * [S-omdb-007, omdb-021] URL-shape pin on both arms: the search query
+     * is exactly {s, apikey} plus the optional y hint — page, type and
+     * full NEVER enter it. The page-1-only law was documented in two
+     * places and pinned nowhere; smuggling a page parameter would silently
+     * change what "first-page shortlist" means. The details arm's
+     * plot=full must not leak into the search URL either.
+     */
+    public function test_search_url_carries_only_the_s_apikey_and_optional_y_parameters(): void
+    {
+        $captured = [];
+        $api = new OmdbApi('key', true, 0, null, static function (string $url) use (&$captured): array {
+            $captured[] = $url;
+
+            return ['Response' => 'True', 'Search' => []];
+        });
+
+        $api->search('Inception');
+        $api->search('Inception', 2010);
+
+        $this->assertCount(2, $captured);
+        $this->assertSame('https://www.omdbapi.com/?s=Inception&apikey=key', $captured[0]);
+
+        $absentYearQuery = [];
+        parse_str((string) parse_url($captured[0], PHP_URL_QUERY), $absentYearQuery);
+        $hintedYearQuery = [];
+        parse_str((string) parse_url($captured[1], PHP_URL_QUERY), $hintedYearQuery);
+
+        $this->assertSame(['s', 'apikey'], array_keys($absentYearQuery));
+        $this->assertSame(['s', 'apikey', 'y'], array_keys($hintedYearQuery));
+        $this->assertSame('2010', $hintedYearQuery['y']);
+        foreach (['page', 'type', 'full', 'plot'] as $smuggled) {
+            $this->assertArrayNotHasKey($smuggled, $absentYearQuery, "search must never send {$smuggled}");
+            $this->assertArrayNotHasKey($smuggled, $hintedYearQuery, "search must never send {$smuggled}");
+        }
+    }
+
+    /**
+     * [S-omdb-007, omdb-021] The real wire carries members the fixtures
+     * never represented: envelope-level totalResults and per-row Poster.
+     * Both are ignored without corrupting the shortlist — every emitted row
+     * keeps exactly the four pinned keys, whatever the upstream row shape.
+     */
+    public function test_search_ignores_total_results_and_poster_shaped_wire_members(): void
+    {
+        $data = [
+            'Response' => 'True',
+            'totalResults' => '142',
+            'Search' => [
+                [
+                    'imdbID' => 'tt1375666',
+                    'Title' => 'Inception',
+                    'Year' => '2010',
+                    'Type' => 'movie',
+                    'Poster' => 'https://m.media-amazon.com/images/M/MV5BMjAxMzY3NjcxXkEyXkFqcGdeQXVyNjU0OTQ0OTY@._V1_SX300.jpg',
+                ],
+                [
+                    'imdbID' => 'tt0816692',
+                    'Title' => 'Interstellar',
+                    'Year' => '2014',
+                    'Type' => 'movie',
+                    'Poster' => 'N/A',
+                ],
+            ],
+        ];
+        $api = new OmdbApi('key', true, 0, null, static fn(string $url): array => $data);
+
+        $result = $api->search('Inception');
+
+        $this->assertSame([
+            ['imdb_id' => 'tt1375666', 'title' => 'Inception', 'year' => '2010', 'type' => 'movie'],
+            ['imdb_id' => 'tt0816692', 'title' => 'Interstellar', 'year' => '2014', 'type' => 'movie'],
+        ], $result);
+    }
+
     public function test_get_by_imdb_id_returns_null_on_null_response(): void
     {
         $api = new OmdbApi('key', true, 0, null, static fn(string $url): ?array => null);
@@ -968,8 +1221,11 @@ final class OmdbApiTest extends TestCase
      * [phlix-omdb-005] Default-deny law: a body that never states what it
      * is (no Response member) proves nothing and must not enter the replay
      * cache — the old law defaulted every non-'False' shape to cacheable,
-     * storing unprovable bodies as if they were URL-stable truth. The
-     * caller-visible shape of each method is unchanged; only admission moves.
+     * storing unprovable bodies as if they were URL-stable truth.
+     * [S-omdb-007] The strict-success gate now refuses this shape at the
+     * search() boundary too (omdb-030: the old asymmetry let a Response-less
+     * body carrying a Search list answer with rows), so the caller-visible
+     * shape moved with the admission law: empty shortlist, loud warning.
      */
     public function test_body_without_response_key_is_never_cached(): void
     {
@@ -978,7 +1234,7 @@ final class OmdbApiTest extends TestCase
 
         $items = $api->search('Inception');
 
-        $this->assertCount(1, $items, 'the search path still returns decoded items');
+        $this->assertSame([], $items, 'a Response-less body never yields search rows');
 
         $cache = new \ReflectionProperty(OmdbApi::class, 'cache');
         $cache->setAccessible(true);

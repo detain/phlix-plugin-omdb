@@ -88,6 +88,12 @@ use Workerman\Worker;
  */
 final class OmdbApi
 {
+    // [S-omdb-007, omdb-008] The search() parse boundary runs the SAME
+    // sanitize choke as the OmdbPlugin detail map — control-byte strip +
+    // MAX_FIELD_BYTES byte cap — so hostile JSON can no longer reach host
+    // persistence/UI/log through the search path unsanitized.
+    use FieldSanitizer;
+
     /**
      * Date the "no released phlix-server tag carries the SourceRateLimiter
      * belt or the 2026-07-21+ enrichment chain" census was measured against
@@ -613,6 +619,16 @@ final class OmdbApi
      * deferred (it changes the public signature); until then callers needing
      * deeper pages cannot get them through this class.
      *
+     * [S-omdb-007] The parse boundary is now a full choke, not a type
+     * filter: rows proceed only on a validated success envelope
+     * (`Response === 'True'`, mirroring getByImdbId's law — a junk body
+     * carrying a Search list answers empty and announces itself instead of
+     * flowing rows); imdbID is format-gated to the same `^tt\d{7,10}$`
+     * getByImdbId() demands (so every surfaced id round-trips, and a
+     * missing/non-string/sentinel/junk key all drop cleanly with no error);
+     * and Title/Year/Type pass the shared FieldSanitizer control-byte strip
+     * + byte cap before they cross to the host.
+     *
      * @param string $title Title to search for
      * @param int|null $year Optional release year, sent as a hint (see above)
      * @return list<array{imdb_id: non-empty-string, title: string, year: string, type: string}>
@@ -631,7 +647,20 @@ final class OmdbApi
             return [];
         }
 
-        if (($data['Response'] ?? '') === 'False') {
+        // [S-omdb-007, omdb-030] Validated-success law, mirroring
+        // getByImdbId(): only the literal 'True' proves the envelope means
+        // what it says. The old gate short-circuited just the 'False'
+        // string, so a Response-less or junk-Response body carrying a
+        // Search list still answered with rows — the asymmetry was law
+        // drift between two endpoints of the same API. A refusal
+        // announces itself: the silent [] used to be indistinguishable
+        // from "no matches" in the log stream.
+        if (($data['Response'] ?? null) !== 'True') {
+            $this->logger?->warning(
+                'OMDb search answered with an unvalidated response envelope; the result was discarded',
+                ['url' => $this->redactSecrets($url)]
+            );
+
             return [];
         }
 
@@ -646,21 +675,30 @@ final class OmdbApi
                 continue;
             }
 
-            $imdbId = (is_string($result['imdbID'] ?? null) ? $result['imdbID'] : '');
-            // [phlix-omdb-024] OMDb emits the 'N/A' sentinel in imdbID for
-            // rows with no id (same folded sentinel idiom as textField()).
-            // Unlike the passthrough year/type display strings, imdb_id is
-            // the fetch key callers hand back to getByImdbId() — an 'N/A'
-            // row can never round-trip, so it is dropped, not surfaced.
-            if ($imdbId === '' || strcasecmp(trim($imdbId), 'N/A') === 0) {
+            // [S-omdb-007, omdb-031/044] imdbID carries getByImdbId's own
+            // format law: 'tt' + 7-10 digits. One gate subsumes the old
+            // ''/'N/A' sentinel check and the never-fed imdbID-key-ABSENT
+            // variant: a missing, non-string, sentinel or junk id can never
+            // round-trip through getByImdbId(), so the row drops quietly —
+            // a shape decision, not an error.
+            $imdbId = $result['imdbID'] ?? null;
+            if (is_string($imdbId) === false || preg_match('/^tt\d{7,10}$/', $imdbId) !== 1) {
                 continue;
             }
 
+            // [S-omdb-007, omdb-008] Title/Year/Type ride the shared
+            // FieldSanitizer choke (control-byte strip + MAX_FIELD_BYTES
+            // byte cap, no sentinel gate — an upstream 'N/A' year/type is
+            // honest passthrough display data, pinned by
+            // test_search_drops_rows_with_na_imdb_id_sentinel). The old
+            // copy was is_string-only: ESC/ANSI/C1 sequences and megabyte
+            // strings reached host persistence, logs and TV UIs through
+            // this boundary alone.
             $items[] = [
                 'imdb_id' => $imdbId,
-                'title'   => (is_string($result['Title'] ?? null) ? $result['Title'] : ''),
-                'year'    => (is_string($result['Year'] ?? null) ? $result['Year'] : ''),
-                'type'    => (is_string($result['Type'] ?? null) ? $result['Type'] : ''),
+                'title'   => self::rowField($result['Title'] ?? null),
+                'year'    => self::rowField($result['Year'] ?? null),
+                'type'    => self::rowField($result['Type'] ?? null),
             ];
         }
 
