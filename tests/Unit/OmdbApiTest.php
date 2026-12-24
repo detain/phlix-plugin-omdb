@@ -24,6 +24,13 @@ final class OmdbApiTest extends TestCase
      */
     private const CANARY_KEY = 'canary-omdb-key-9f3a7c';
 
+    /**
+     * [S-omdb-021] UTC day length — the calendar quantum of the day-reset
+     * cooldown, mirroring the private src constant so the midnight-exactness
+     * asserts can recompute the expected instant from a captured base.
+     */
+    private const UTC_DAY_SECONDS = 86400;
+
     public function test_extract_ratings_parses_imdb_rating(): void
     {
         $details = [
@@ -2425,6 +2432,10 @@ final class OmdbApiTest extends TestCase
             'Error' => 'API key is over its daily limit.',
         ]);
 
+        // [omdb-046] Capture the base BEFORE the arm: the expected midnight
+        // is recomputed from it below, so no live-clock comparison can
+        // straddle the UTC boundary second.
+        $base = time();
         $api->getByImdbId('tt1375666');
 
         $until = new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil');
@@ -2432,9 +2443,11 @@ final class OmdbApiTest extends TestCase
         /** @var int $value */
         $value = $until->getValue($api);
 
-        $this->assertGreaterThan(time(), $value);
-        $this->assertLessThanOrEqual(time() + 86400, $value);
-        $this->assertSame(0, $value % 86400);
+        $this->assertSame(
+            intdiv($base + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS,
+            $value,
+            'the cooldown expires at the next UTC midnight exactly'
+        );
     }
 
     /**
@@ -2516,12 +2529,18 @@ final class OmdbApiTest extends TestCase
             'Error' => 'You have hit your daily rate limit.',
         ]);
 
+        // [omdb-046] $base before the arm; midnight recomputed from it.
+        $base = time();
+
         $this->assertNull($api->getByImdbId('tt1375666'));
 
         $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
         $this->assertIsInt($until);
-        $this->assertGreaterThan(time(), $until);
-        $this->assertSame(0, $until % 86400, 'the daily family cools until the UTC day rolls over');
+        $this->assertSame(
+            intdiv($base + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS,
+            $until,
+            'the daily family cools until the UTC day rolls over'
+        );
 
         $this->assertCount(1, $logger->records);
         $this->assertStringContainsString('over its daily limit', $logger->records[0][1]);
@@ -3890,6 +3909,9 @@ final class OmdbApiTest extends TestCase
         $seam->setAccessible(true);
         $seam->setValue($api, static fn(string $url): array => ['body' => '<html>rate limited</html>', 'error' => '', 'status' => 429]);
 
+        // [omdb-046] $base before the arm; midnight recomputed from it.
+        $base = time();
+
         $original = \Workerman\Worker::$eventLoopClass;
         \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
         try {
@@ -3910,8 +3932,11 @@ final class OmdbApiTest extends TestCase
 
         $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
         $this->assertIsInt($until);
-        $this->assertGreaterThan(time(), $until);
-        $this->assertSame(0, $until % 86400, 'the fallback arm expires at the next UTC midnight exactly');
+        $this->assertSame(
+            intdiv($base + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS,
+            $until,
+            'the fallback arm expires at the next UTC midnight exactly'
+        );
     }
 
     /**
@@ -4109,6 +4134,11 @@ final class OmdbApiTest extends TestCase
             'status' => $status,
         ]);
 
+        // [omdb-046] $base before the arm: the dayArm row's expected
+        // midnight is recomputed from it — no live-clock GT comparison that
+        // can straddle the UTC boundary second.
+        $base = time();
+
         $original = \Workerman\Worker::$eventLoopClass;
         \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
         try {
@@ -4119,11 +4149,15 @@ final class OmdbApiTest extends TestCase
 
         $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
         $this->assertIsInt($until);
-        $this->assertGreaterThan(time(), $until, 'every throttle family arms a live window');
 
         if ($dayArm === true) {
-            $this->assertSame(0, $until % 86400, 'only 429 keeps the next-UTC-midnight fallback');
+            $this->assertSame(
+                intdiv($base + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS,
+                $until,
+                'only 429 keeps the next-UTC-midnight fallback'
+            );
         } else {
+            $this->assertGreaterThan(time(), $until, 'every throttle family arms a live window');
             $this->assertGreaterThanOrEqual(time() + 298, $until, 'the bounded fallback is the 300 s window');
             $this->assertLessThanOrEqual(time() + 302, $until);
         }
@@ -4149,6 +4183,77 @@ final class OmdbApiTest extends TestCase
             '503 unavailable' => [503, false, 'OMDb upstream answered HTTP 503'],
             '504 gateway timeout' => [504, false, 'OMDb upstream answered HTTP 504'],
             '451 edge code rides the bucket' => [451, false, 'OMDb upstream answered HTTP 451'],
+        ];
+    }
+
+    /**
+     * [omdb-045] The three Retry-After reject arms, pinned through the seam.
+     * A past HTTP-date and a garbage value parse to null and fall through to
+     * the 429 day-reset arm — the exact next-UTC-midnight instant, recomputed
+     * from a captured base per the [omdb-046] discipline. The literal '0' is
+     * NOT a reject: it parses as a real hint and arms "until now" — a
+     * zero-length window that releases the gate on the spot (subtle, and
+     * until now unpinned by any test).
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('retryAfterRejectArmProvider')]
+    public function test_curl_arm_pins_the_retry_after_reject_arms(string $retryAfter, bool $armsMidnight): void
+    {
+        $logger = new OmdbCapturingLogger();
+        $api = new OmdbApi(self::CANARY_KEY, true, 3600, $logger);
+
+        $seam = new \ReflectionProperty(OmdbApi::class, 'curlTransport');
+        $seam->setAccessible(true);
+        $seam->setValue($api, static fn(string $url): array => [
+            'body' => '<html>edge wall</html>',
+            'error' => '',
+            'status' => 429,
+            'retry_after' => $retryAfter,
+        ]);
+
+        $base = time();
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = 'Workerman\\Events\\Swoole';
+        try {
+            $this->assertNull($api->getByImdbId('tt1375666'));
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+
+        $until = (new \ReflectionProperty(OmdbApi::class, 'overLimitCooldownUntil'))->getValue($api);
+        $this->assertIsInt($until);
+
+        $this->assertCount(1, $logger->records, 'exactly one family warning per breach');
+        [$level, $message, $context] = $logger->records[0];
+        $this->assertSame('warning', $level);
+        $this->assertStringContainsString('OMDb throttled the API key (HTTP 429)', $message);
+        $this->assertStringNotContainsString(self::CANARY_KEY, serialize($context));
+
+        if ($armsMidnight === true) {
+            $this->assertSame(
+                intdiv($base + self::UTC_DAY_SECONDS, self::UTC_DAY_SECONDS) * self::UTC_DAY_SECONDS,
+                $until,
+                'a rejected hint falls through to the 429 next-UTC-midnight arm'
+            );
+            $this->assertArrayNotHasKey('retry_after_seconds', $context, 'a rejected hint never rides the log');
+            $this->assertTrue($api->isOverLimitCoolingDown(), 'the day arm keeps the gate shut');
+        } else {
+            // '0' arms $until = the arm's own instant: pinned between the
+            // captured base and the assert-time clock, so the window is
+            // exactly zero and the gate is already open.
+            $this->assertGreaterThanOrEqual($base, $until, 'the zero hint arms at the dispatch instant');
+            $this->assertLessThanOrEqual(time(), $until, "the '0' hint arms until-now, never into the future");
+            $this->assertFalse($api->isOverLimitCoolingDown(), "the '0' hint releases the cooldown immediately");
+            $this->assertSame(0, $context['retry_after_seconds'], 'the parsed zero hint rides the log');
+        }
+    }
+
+    /** @return array<string, array{string, bool}> */
+    public static function retryAfterRejectArmProvider(): array
+    {
+        return [
+            'past HTTP-date falls to midnight' => [gmdate('D, d M Y H:i:s', time() - 120) . ' GMT', true],
+            "literal '0' arms until-now" => ['0', false],
+            'garbage falls to midnight' => ['not-a-date', true],
         ];
     }
 
