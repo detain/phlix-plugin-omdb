@@ -228,7 +228,10 @@ final class OmdbPluginTest extends TestCase
 
     /**
      * Consequence: Metascore is dropped entirely — it appears neither as a
-     * rating source nor as a top-level 'metascore' field.
+     * rating source nor as a top-level 'metascore' field. With no enum-safe
+     * rating left, the [S-omdb-001] built-by-omission law leaves the whole
+     * 'ratings' key ABSENT (an empty list carries nothing for the host's
+     * extractRatings() loop).
      */
     public function test_getDetails_drops_metascore(): void
     {
@@ -243,11 +246,7 @@ final class OmdbPluginTest extends TestCase
         $result = $plugin->getDetails('tt1375666');
 
         $this->assertArrayNotHasKey('metascore', $result);
-        $ratings = $result['ratings'] ?? null;
-        if (!is_array($ratings)) {
-            $this->fail('getDetails must expose a ratings list');
-        }
-        $this->assertSame([], array_column($ratings, 'source'));
+        $this->assertArrayNotHasKey('ratings', $result);
     }
 
     /**
@@ -373,11 +372,61 @@ final class OmdbPluginTest extends TestCase
     // -------------------------------------------------------------------------
 
     /**
-     * Consequence: getDetails() returns complete metadata structure.
+     * Consequence: [S-omdb-001] a full movie envelope maps onto the host's
+     * canonical wire surface — FieldMappers::fromGeneric() keys plus the
+     * ratings leg — with genres/actors as split lists, year/runtime as ints,
+     * Rated as official_rating, the IMDb id inside external_ids, and NO
+     * non-canonical key emitted at all.
      */
     public function test_getDetails_returns_complete_metadata(): void
     {
-        $details = [
+        $plugin = $this->makeConfiguredPluginWithDetails(self::fullEnvelope());
+
+        $result = $plugin->getDetails('tt1375666');
+
+        $this->assertSame(['imdb' => 'tt1375666'], $result['external_ids']);
+        $this->assertSame('Inception', $result['title']);
+        $this->assertSame(
+            'A thief who steals corporate secrets through dream-sharing technology.',
+            $result['overview']
+        );
+        $this->assertSame(['Action', 'Adventure', 'Sci-Fi'], $result['genres']);
+        $this->assertSame(2010, $result['year']);
+        $this->assertSame(148, $result['runtime']);
+        $this->assertSame('PG-13', $result['official_rating']);
+        $this->assertSame('Christopher Nolan', $result['director']);
+        $this->assertSame(
+            ['Leonardo DiCaprio', 'Joseph Gordon-Levitt', 'Elliot Page'],
+            $result['actors']
+        );
+        $this->assertSame('https://m.media-amazon.com/images/M/poster.jpg', $result['poster_url']);
+        $ratings = $result['ratings'] ?? null;
+        if (!is_array($ratings)) {
+            $this->fail('getDetails must expose a ratings list');
+        }
+        $this->assertCount(2, $ratings);
+
+        // Keys the host's generic mapper never reads are not emitted: the
+        // old plugin-local vocabulary is gone, not merely empty.
+        foreach (
+            [
+                'source', 'imdb_id', 'rated', 'released', 'genre', 'plot',
+                'writer', 'language', 'country', 'awards', 'type',
+            ] as $legacy
+        ) {
+            $this->assertArrayNotHasKey($legacy, $result, "non-canonical key '$legacy' must not be emitted");
+        }
+    }
+
+    /**
+     * A complete, all-values-present OMDb movie body (the reference envelope
+     * for wire-surface pins).
+     *
+     * @return array<string, mixed>
+     */
+    private static function fullEnvelope(): array
+    {
+        return [
             'Response' => 'True',
             'Title' => 'Inception',
             'Year' => '2010',
@@ -400,22 +449,56 @@ final class OmdbPluginTest extends TestCase
                 ['Source' => 'Rotten Tomatoes', 'Value' => '87%'],
             ],
         ];
-        $plugin = $this->makeConfiguredPluginWithDetails($details);
+    }
 
-        $result = $plugin->getDetails('tt1375666');
+    /**
+     * [S-omdb-001] Host-shape pin: the emitted key vocabulary is the
+     * plugin->host wire surface, so EVERY key getDetails() emits on a
+     * full-value envelope must be consumed by the host — the fixture below
+     * mirrors FieldMappers::fromGeneric()'s read-set (verified against
+     * phlix-server src/Media/Metadata/Resolution/FieldMappers.php) plus the
+     * 'ratings' leg, which PluginSourceConsultation::extractRatings() reads
+     * (fromGeneric itself ignores it). An emitted key outside this fixture
+     * is a wire-surface invention the host would silently drop.
+     */
+    public function test_getDetails_emits_only_host_consumed_keys(): void
+    {
+        $hostConsumed = [
+            'title', 'overview', 'genres', 'year', 'runtime', 'official_rating',
+            'director', 'actors', 'poster_url', 'external_ids', 'ratings',
+        ];
 
-        $this->assertSame('omdb', $result['source']);
-        $this->assertSame('tt1375666', $result['imdb_id']);
-        $this->assertSame('Inception', $result['title']);
-        $this->assertSame('2010', $result['year']);
-        $this->assertSame('PG-13', $result['rated']);
-        $this->assertSame('148 min', $result['runtime']);
-        $this->assertSame('movie', $result['type']);
-        $ratings = $result['ratings'] ?? null;
-        if (!is_array($ratings)) {
-            $this->fail('getDetails must expose a ratings list');
+        $result = $this->makeConfiguredPluginWithDetails(self::fullEnvelope())->getDetails('tt1375666');
+
+        $emitted = array_keys($result);
+        sort($emitted);
+        sort($hostConsumed);
+        $this->assertSame(
+            $hostConsumed,
+            $emitted,
+            'every emitted key must be host-consumed and every host-consumed key must be present on a full envelope'
+        );
+    }
+
+    /**
+     * [S-omdb-001] A TV series envelope carries a year RANGE ("2013–2020")
+     * that is not a year: it is honestly omitted, never coerced to its
+     * leading digits.
+     */
+    public function test_getDetails_omits_series_year_range_instead_of_coercing(): void
+    {
+        foreach (["2013\u{2013}2020", '2013-', '2013-2020', '2013'] as $range) {
+            $details = ['Response' => 'True', 'Title' => 'Arrested Development', 'Year' => $range];
+
+            $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
+
+            if ($range === '2013') {
+                $this->assertSame(2013, $result['year'], 'a bare 4-digit year still maps');
+                continue;
+            }
+            $this->assertArrayNotHasKey('year', $result, "year range '$range' must be omitted, not coerced");
+            $this->assertSame('Arrested Development', $result['title']);
         }
-        $this->assertCount(2, $ratings);
     }
 
     // -------------------------------------------------------------------------
@@ -1009,11 +1092,14 @@ final class OmdbPluginTest extends TestCase
     // -------------------------------------------------------------------------
 
     /**
-     * Consequence: every mapped text field carrying OMDb's literal 'N/A'
-     * ("no value") sentinel maps to '' — the host resolver must never
-     * persist the string 'N/A' as a genre, director, awards line, etc.
+     * Consequence: [S-omdb-001] every mapped field carrying OMDb's literal
+     * 'N/A' ("no value") sentinel is OMITTED — the host resolver must never
+     * persist the string 'N/A' as data, and the built-by-omission wire law
+     * forbids a '' placeholder in its place (the host's Builder reads a
+     * present-but-empty string as a real value). Only the keys this envelope
+     * genuinely carries survive: external_ids (the fetch id) and nothing else.
      */
-    public function test_getDetails_maps_na_sentinels_to_empty_strings(): void
+    public function test_getDetails_omits_na_sentinel_fields(): void
     {
         $sentinelFields = [
             'Title', 'Year', 'Rated', 'Released', 'Runtime', 'Genre', 'Director',
@@ -1026,19 +1112,23 @@ final class OmdbPluginTest extends TestCase
 
         $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
 
-        $outKeys = [
-            'title', 'year', 'rated', 'released', 'runtime', 'genre', 'director',
-            'writer', 'actors', 'plot', 'language', 'country', 'awards', 'poster_url', 'type',
+        $emitted = [
+            'title', 'year', 'official_rating', 'runtime', 'genres', 'director',
+            'actors', 'overview', 'poster_url', 'ratings',
         ];
-        $this->assertSame(array_fill_keys($outKeys, ''), array_intersect_key($result, array_fill_keys($outKeys, true)));
+        foreach ($emitted as $key) {
+            $this->assertArrayNotHasKey($key, $result, "sentinel field must leave '$key' absent, never ''");
+        }
+        $this->assertSame(['external_ids'], array_keys($result));
     }
 
     /**
      * Consequence: a field whose JSON shape is not a string (array/int/bool/
-     * null — hostile or proxied payload shapes) maps to ''; genuine strings
-     * pass through byte-identical.
+     * null — hostile or proxied payload shapes) is OMITTED like a sentinel;
+     * genuine strings pass through byte-identical under the new canonical
+     * keys.
      */
-    public function test_getDetails_maps_non_string_field_shapes_to_empty_strings(): void
+    public function test_getDetails_omits_non_string_field_shapes(): void
     {
         $details = [
             'Response' => 'True',
@@ -1065,23 +1155,25 @@ final class OmdbPluginTest extends TestCase
 
         $this->assertSame('Inception', $result['title']);
         $junkKeys = [
-            'year', 'rated', 'released', 'runtime', 'genre', 'director', 'writer',
-            'actors', 'plot', 'language', 'country',
+            'year', 'official_rating', 'runtime', 'genres', 'director',
+            'actors', 'overview', 'poster_url',
         ];
         foreach ($junkKeys as $key) {
-            $this->assertSame('', $result[$key], "non-string OMDb field must map to empty string ($key)");
+            $this->assertArrayNotHasKey($key, $result, "non-string OMDb field must leave '$key' absent ($key)");
         }
-        $this->assertSame('Won 4 Oscars.', $result['awards']);
-        $this->assertSame('', $result['poster_url']);
-        $this->assertSame('series', $result['type']);
+        // Extras with no host consumer stay unemitted whatever their shape.
+        foreach (['writer', 'language', 'country', 'awards', 'released', 'type'] as $legacy) {
+            $this->assertArrayNotHasKey($legacy, $result);
+        }
     }
 
     /**
      * [OMB-13] Consequence: the 'N/A' sentinel is recognised after trim and
      * case-fold — padded or re-cased variants from a proxy/cache layer must
-     * not leak into host persistence as literal data.
+     * not leak into host persistence as literal data. Under [S-omdb-001] a
+     * recognised sentinel leaves its canonical key ABSENT (no '' placeholder).
      */
-    public function test_getDetails_maps_trimmed_and_case_folded_na_variants_to_empty_strings(): void
+    public function test_getDetails_omits_trimmed_and_case_folded_na_variants(): void
     {
         $variants = [
             'Title' => ' N/A',
@@ -1104,18 +1196,21 @@ final class OmdbPluginTest extends TestCase
 
         $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
 
-        $outKeys = [
-            'title', 'year', 'rated', 'released', 'runtime', 'genre', 'director',
-            'writer', 'actors', 'plot', 'language', 'country', 'awards', 'poster_url', 'type',
+        $emitted = [
+            'title', 'year', 'official_rating', 'runtime', 'genres', 'director',
+            'actors', 'overview', 'poster_url', 'ratings',
         ];
-        $this->assertSame(array_fill_keys($outKeys, ''), array_intersect_key($result, array_fill_keys($outKeys, true)));
+        foreach ($emitted as $key) {
+            $this->assertArrayNotHasKey($key, $result, "folded 'N/A' variant must leave '$key' absent");
+        }
     }
 
     /**
      * [OMB-13] Consequence: the sentinel gate is whole-value folded
      * equality only — a genuine string that merely CONTAINS 'n/a' (or is
      * padded around a longer value) passes through byte-identical,
-     * untrimmed, never dropped.
+     * untrimmed, never dropped. A comma-list member that is itself a whole
+     * sentinel is dropped from the list ('Drama, N/A' yields ['Drama']).
      */
     public function test_getDetails_keeps_genuine_strings_containing_na_substring(): void
     {
@@ -1142,19 +1237,16 @@ final class OmdbPluginTest extends TestCase
         $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
 
         $this->assertSame('N/A.', $result['title']);
-        $this->assertSame('n/a 2010', $result['year']);
-        $this->assertSame('NA', $result['rated']);
-        $this->assertSame('N /A', $result['released']);
-        $this->assertSame(' 148 min ', $result['runtime']);
-        $this->assertSame('Drama, N/A', $result['genre']);
+        // 'n/a 2010' is not a bare 4-digit year: kept-honest means OMITTED,
+        // the sentinel itself never reaches the int gate as data.
+        $this->assertArrayNotHasKey('year', $result);
+        $this->assertSame('NA', $result['official_rating']);
+        // The padded runtime still parses honestly to its int minutes.
+        $this->assertSame(148, $result['runtime']);
+        $this->assertSame(['Drama'], $result['genres']);
         $this->assertSame('Christopher Nolan (n/a)', $result['director']);
-        $this->assertSame('N/AN/A', $result['writer']);
-        $this->assertSame('Leonardo DiCaprio, n/a', $result['actors']);
-        $this->assertSame('A thief whose n/a status is in question.', $result['plot']);
-        $this->assertSame('English', $result['language']);
-        $this->assertSame('/N/A', $result['country']);
-        $this->assertSame('N/A N/A', $result['awards']);
-        $this->assertSame('movie', $result['type']);
+        $this->assertSame(['Leonardo DiCaprio'], $result['actors']);
+        $this->assertSame('A thief whose n/a status is in question.', $result['overview']);
     }
 
     /**
@@ -1174,8 +1266,9 @@ final class OmdbPluginTest extends TestCase
      * [phlix-omdb-011] Consequence: C0/C1 control bytes and DEL are stripped
      * from every emitted field while the newline family (tab, LF, CR) is
      * kept. The strip runs BEFORE the sentinel gate, so a control-smuggled
-     * 'N/A' variant ("\x1Bn/a", "N/A\x7F") maps to '' instead of reaching
-     * host persistence with escape sequences shielding the sentinel.
+     * 'N/A' variant ("\x1Bn/a", "N/A\x7F") collapses to the sentinel and its
+     * canonical key is OMITTED instead of reaching host persistence with
+     * escape sequences shielding the sentinel.
      */
     public function test_text_field_strips_control_bytes_but_keeps_tab_and_newline(): void
     {
@@ -1185,7 +1278,7 @@ final class OmdbPluginTest extends TestCase
             'Ratings' => [],
             'Title' => "In\x1B[31mception\x00",
             'Genre' => "Dra\x07ma\x7F",
-            'Awards' => "Won\xC2\x85Oscars",
+            'Director' => "Chris\xC2\x85Nolan",
             'Plot' => "Line1\nLine2\tTabbed\rReturn",
             'Country' => "\x1Bn/a",
             'Rated' => "N/A\x7F",
@@ -1194,11 +1287,12 @@ final class OmdbPluginTest extends TestCase
         $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
 
         $this->assertSame('In[31mception', $result['title']);
-        $this->assertSame('Drama', $result['genre']);
-        $this->assertSame('WonOscars', $result['awards']);
-        $this->assertSame("Line1\nLine2\tTabbed\rReturn", $result['plot']);
-        $this->assertSame('', $result['country']);
-        $this->assertSame('', $result['rated']);
+        $this->assertSame(['Drama'], $result['genres']);
+        $this->assertSame('ChrisNolan', $result['director']);
+        $this->assertSame("Line1\nLine2\tTabbed\rReturn", $result['overview']);
+        // Control-shielded sentinels collapse to the sentinel: the key is
+        // omitted outright, not emitted as ''.
+        $this->assertArrayNotHasKey('official_rating', $result);
     }
 
     /**
@@ -1218,9 +1312,9 @@ final class OmdbPluginTest extends TestCase
 
         $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
 
-        $plot = $result['plot'] ?? null;
+        $plot = $result['overview'] ?? null;
         if (!is_string($plot)) {
-            $this->fail('getDetails must expose a plot string');
+            $this->fail('getDetails must expose an overview string');
         }
         $this->assertSame(16384, strlen($plot));
         $this->assertSame('Inception', $result['title']);
@@ -1248,9 +1342,9 @@ final class OmdbPluginTest extends TestCase
         $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
 
         // 16384 = 5461 full characters + 1 dangling lead byte -> dropped.
-        $this->assertSame(str_repeat($character, 5461), $result['plot']);
-        $this->assertSame(16383, strlen($result['plot']));
-        $this->assertNotFalse(json_encode($result['plot']), 'capped field must stay valid UTF-8');
+        $this->assertSame(str_repeat($character, 5461), $result['overview']);
+        $this->assertSame(16383, strlen($result['overview']));
+        $this->assertNotFalse(json_encode($result['overview']), 'capped field must stay valid UTF-8');
     }
 
     /**
@@ -1260,19 +1354,19 @@ final class OmdbPluginTest extends TestCase
      */
     public function test_text_field_leaves_values_below_the_cap_byte_identical(): void
     {
-        $awards = str_repeat('Won an award. ', 1170); // 16380 bytes, under the 16384 cap
+        $director = str_repeat('Won an award. ', 1170); // 16380 bytes, under the 16384 cap
 
         $details = [
             'Response' => 'True',
             'Title' => 'Inception',
             'imdbRating' => 'N/A',
             'Ratings' => [],
-            'Awards' => $awards,
+            'Director' => $director,
         ];
 
         $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
 
-        $this->assertSame($awards, $result['awards']);
+        $this->assertSame($director, $result['director']);
     }
 
     // -------------------------------------------------------------------------
@@ -1325,8 +1419,9 @@ final class OmdbPluginTest extends TestCase
     /**
      * [M-OMDB-07 minor] Poster values that are not strict-lowercase https
      * URLs (plaintext http:, other schemes, uppercase scheme variants,
-     * malformed slashes) are dropped: getDetails emits '' and getImages
-     * returns []. A tampered or transparently-proxied body must never ship
+     * malformed slashes) are dropped: getDetails omits poster_url entirely
+     * ([S-omdb-001] absent, never '') and getImages returns []. A tampered
+     * or transparently-proxied body must never ship
      * a fetchable non-TLS art URL into host persistence.
      */
     public function test_poster_values_outside_strict_https_are_dropped(): void
@@ -1348,7 +1443,11 @@ final class OmdbPluginTest extends TestCase
             $details = ['Response' => 'True', 'Title' => 'Inception', 'Poster' => $poster];
 
             $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
-            $this->assertSame('', $result['poster_url'], 'non-https Poster must map to empty string: ' . $poster);
+            $this->assertArrayNotHasKey(
+                'poster_url',
+                $result,
+                'non-https Poster must leave poster_url absent: ' . $poster
+            );
 
             $images = $this->makeConfiguredPluginWithPoster($details)->getImages('tt1375666');
             $this->assertSame([], $images, 'non-https Poster must yield no images: ' . $poster);
@@ -1359,9 +1458,9 @@ final class OmdbPluginTest extends TestCase
      * [OMB-11] Poster host tightening: https alone is not enough. A body
      * that is proxied, tampered or simply foreign can carry an https URL
      * whose authority smuggles credentials (userinfo), an explicit port,
-     * or a host OMDb never serves art from — every such value flows into
-     * host persistence and a client image loader. Each row must map to ''
-     * in getDetails() and [] in getImages().
+     * or a host OMDb never serves art from — every such value would flow
+     * into host persistence and a client image loader. Each row must leave
+     * poster_url absent in getDetails() and yield [] in getImages().
      */
     public function test_poster_userinfo_port_and_foreign_host_rows_are_dropped(): void
     {
@@ -1397,7 +1496,11 @@ final class OmdbPluginTest extends TestCase
             $details = ['Response' => 'True', 'Title' => 'Inception', 'Poster' => $poster];
 
             $result = $this->makeConfiguredPluginWithDetails($details)->getDetails('tt1375666');
-            $this->assertSame('', $result['poster_url'], 'untrusted Poster must map to empty string: ' . $poster);
+            $this->assertArrayNotHasKey(
+                'poster_url',
+                $result,
+                'untrusted Poster must leave poster_url absent: ' . $poster
+            );
 
             $images = $this->makeConfiguredPluginWithPoster($details)->getImages('tt1375666');
             $this->assertSame([], $images, 'untrusted Poster must yield no images: ' . $poster);

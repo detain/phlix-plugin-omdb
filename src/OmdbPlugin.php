@@ -465,6 +465,20 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
      * media_item_id and drives writing ratings/fields into the DB. Results are
      * intended to merge UNDER TMDB (gap-fill only).
      *
+     * [S-omdb-001] The emitted key vocabulary is the host's canonical wire
+     * surface — the keys FieldMappers::fromGeneric() reads (title, overview,
+     * genres, year, runtime, official_rating, director, actors, poster_url,
+     * external_ids) plus the `ratings` leg PluginSourceConsultation::
+     * extractRatings() consumes — mirroring the anidb sibling. The payload
+     * is BUILT BY OMISSION: a key is present only when it carries a usable
+     * value; 'N/A' sentinels, junk shapes and unparseable numbers leave the
+     * key ABSENT (never a '' placeholder), so the host's "missing !=
+     * present-but-empty" contract survives the hop. OMDb-native extras
+     * (Writer, Language, Country, Awards, Released, Type) have no consumer
+     * on the generic path and are deliberately not emitted; a future step
+     * that wants them must ride a documented advisory key the host safely
+     * ignores.
+     *
      * Ratings are emitted enum-safe for `metadata_ratings.source`
      * (allowed: imdb, tmdb, rt, aggregate): IMDb -> `imdb`,
      * Rotten Tomatoes -> `rt`. Metascore is DROPPED (no valid ENUM member),
@@ -503,32 +517,107 @@ final class OmdbPlugin implements ConfigurableInterface, LifecycleInterface, Met
             $ratingList[] = ['source' => 'rt', 'score' => $ratings['rotten_tomatoes']];
         }
 
-        // Build the return array with standard metadata fields (pure read).
-        // Every OMDb text field goes through textField(): the API encodes
-        // "no value" as the literal string 'N/A', and a proxied/foreign body
-        // can carry any JSON shape — both collapse to ''. The Poster member
-        // goes through posterUrl(), which additionally requires an https
-        // URL on an OMDb art CDN host (no userinfo, no port).
-        return [
-            'source'    => self::SOURCE_NAME,
-            'imdb_id'   => $externalId,
-            'title'     => self::textField($details, 'Title'),
-            'year'      => self::textField($details, 'Year'),
-            'rated'     => self::textField($details, 'Rated'),
-            'released'  => self::textField($details, 'Released'),
-            'runtime'   => self::textField($details, 'Runtime'),
-            'genre'     => self::textField($details, 'Genre'),
-            'director'  => self::textField($details, 'Director'),
-            'writer'    => self::textField($details, 'Writer'),
-            'actors'    => self::textField($details, 'Actors'),
-            'plot'      => self::textField($details, 'Plot'),
-            'language'  => self::textField($details, 'Language'),
-            'country'   => self::textField($details, 'Country'),
-            'awards'    => self::textField($details, 'Awards'),
-            'poster_url' => self::posterUrl($details),
-            'type'      => self::textField($details, 'Type'),
-            'ratings'   => $ratingList,
-        ];
+        // [S-omdb-001] Build the payload by omission: every canonical key is
+        // added only when it carries a usable value, so an 'N/A' sentinel,
+        // junk shape or unparseable number leaves the key ABSENT — never a
+        // '' placeholder (the host's Builder treats present-but-empty as
+        // data). Values keep textField()'s control-byte strip and byte cap.
+        $out = [];
+
+        // The canonical id leg: FieldMappers reads external_ids (a
+        // stringMap), not a top-level imdb_id. The id is the fetch key we
+        // were handed, so it is present whenever that key is non-empty.
+        if ($externalId !== '') {
+            $out['external_ids'] = ['imdb' => $externalId];
+        }
+
+        $title = self::textField($details, 'Title');
+        if ($title !== '') {
+            $out['title'] = $title;
+        }
+
+        // OMDb 'Plot' is the host's canonical synopsis key, overview.
+        $plot = self::textField($details, 'Plot');
+        if ($plot !== '') {
+            $out['overview'] = $plot;
+        }
+
+        // genres/actors are list-typed on the host side (stringList /
+        // actorNames drop non-array payloads entirely), so the comma-joined
+        // OMDb strings are split and each member passes the same sentinel
+        // gate as a whole value: 'Drama, N/A' yields ['Drama'].
+        $genres = self::commaList(self::textField($details, 'Genre'));
+        if ($genres !== []) {
+            $out['genres'] = $genres;
+        }
+
+        $actors = self::commaList(self::textField($details, 'Actors'));
+        if ($actors !== []) {
+            $out['actors'] = $actors;
+        }
+
+        // year and runtime are int-typed on the host side. Only an honest
+        // parse is coerced: a bare 4-digit year becomes its int, "148 min"
+        // becomes 148; a series range like "2013–2020" (or "2013-") is NOT
+        // a year and is omitted rather than coerced to its first digits.
+        $year = trim(self::textField($details, 'Year'));
+        if (preg_match('/^\d{4}$/', $year) === 1) {
+            $out['year'] = (int) $year;
+        }
+        if (preg_match('/^\s*(\d+)(?:\s*min)?\s*$/', self::textField($details, 'Runtime'), $m) === 1) {
+            $out['runtime'] = (int) $m[1];
+        }
+
+        // OMDb 'Rated' (MPAA) is the canonical official_rating.
+        $rated = self::textField($details, 'Rated');
+        if ($rated !== '') {
+            $out['official_rating'] = $rated;
+        }
+
+        $director = self::textField($details, 'Director');
+        if ($director !== '') {
+            $out['director'] = $director;
+        }
+
+        $poster = self::posterUrl($details);
+        if ($poster !== '') {
+            $out['poster_url'] = $poster;
+        }
+
+        if ($ratingList !== []) {
+            $out['ratings'] = $ratingList;
+        }
+
+        // OMDb extras with no consumer on the host's generic path —
+        // Writer, Language, Country, Awards, Released, Type — are not
+        // emitted (see the wire-surface note on getDetails()).
+        return $out;
+    }
+
+    /**
+     * Split a comma-joined OMDb string (Genre, Actors) into a clean list.
+     *
+     * Members are trimmed; blank members and whole-value 'N/A' members are
+     * dropped (the same folded gate textField() applies to the whole
+     * value); duplicates collapse keeping first occurrence. The input is
+     * already control-stripped and byte-capped by textField().
+     *
+     * @return list<string>
+     */
+    private static function commaList(string $value): array
+    {
+        $out = [];
+        foreach (explode(',', $value) as $member) {
+            $member = trim($member);
+            if ($member === '' || strcasecmp($member, 'N/A') === 0) {
+                continue;
+            }
+            if (!in_array($member, $out, true)) {
+                $out[] = $member;
+            }
+        }
+
+        return $out;
     }
 
     /**
