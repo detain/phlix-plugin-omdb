@@ -501,6 +501,170 @@ final class OmdbPluginTest extends TestCase
         }
     }
 
+    /**
+     * [S-omdb-002] omdb-022: 'series' is an advertised media type, and a
+     * real TV body differs in shape from the movie reference envelope:
+     * Year is a range ("2013–2020"), Released and Runtime are 'N/A',
+     * Director is 'N/A', and the body carries totalSeasons. This pins
+     * exactly what the S-omdb-001 map survives for a series: the emitted
+     * wire surface is the host-consumed vocabulary minus year/runtime/
+     * director — each shape-dead key ABSENT, never '' — and TV-only
+     * members never cross the boundary.
+     */
+    public function test_getDetails_maps_a_real_tv_series_envelope(): void
+    {
+        $plugin = $this->makeConfiguredPluginWithDetails(self::tvSeriesEnvelope());
+
+        $result = $plugin->getDetails('tt0367279');
+
+        $this->assertSame(['imdb' => 'tt0367279'], $result['external_ids']);
+        $this->assertSame('Arrested Development', $result['title']);
+        $this->assertSame(
+            'Level-headed son Michael Bluth takes over family affairs after his father is imprisoned.',
+            $result['overview']
+        );
+        $this->assertSame(['Comedy'], $result['genres']);
+        $this->assertSame(
+            ['Jason Bateman', 'Michael Cera', 'Portia de Rossi'],
+            $result['actors']
+        );
+        $this->assertSame('TV-14', $result['official_rating']);
+        $this->assertSame('https://m.media-amazon.com/images/M/tv_poster.jpg', $result['poster_url']);
+        $this->assertSame(
+            [
+                ['source' => 'imdb', 'score' => 8.7],
+                ['source' => 'rt', 'score' => 9.1],
+            ],
+            $result['ratings']
+        );
+
+        // Shape-dead on a series body: the range year, the N/A runtime and
+        // the N/A director leave their canonical keys absent (built by
+        // omission) — not '', not a coerced 2013.
+        $this->assertArrayNotHasKey('year', $result);
+        $this->assertArrayNotHasKey('runtime', $result);
+        $this->assertArrayNotHasKey('director', $result);
+
+        // TV-only members and plugin-local keys never cross the boundary.
+        foreach (['totalSeasons', 'Season', 'Type', 'Released', 'Writer', 'Metascore', 'imdbVotes'] as $foreign) {
+            $this->assertArrayNotHasKey($foreign, $result);
+        }
+
+        // Exact wire surface for a series: the same host-consumed
+        // vocabulary as the movie envelope minus the three shape-dead keys.
+        $emitted = array_keys($result);
+        sort($emitted);
+        $this->assertSame(
+            ['actors', 'external_ids', 'genres', 'official_rating', 'overview', 'poster_url', 'ratings', 'title'],
+            $emitted
+        );
+    }
+
+    /**
+     * A real OMDb TV-series body (Arrested Development, tt0367279): the
+     * series-shaped counterpart of fullEnvelope().
+     *
+     * @return array<string, mixed>
+     */
+    private static function tvSeriesEnvelope(): array
+    {
+        return [
+            'Response' => 'True',
+            'Title' => 'Arrested Development',
+            'Year' => "2013\u{2013}2020",
+            'Rated' => 'TV-14',
+            'Released' => 'N/A',
+            'Runtime' => 'N/A',
+            'Genre' => 'Comedy',
+            'Director' => 'N/A',
+            'Writer' => 'Mitchell Hurwitz',
+            'Actors' => 'Jason Bateman, Michael Cera, Portia de Rossi',
+            'Plot' => 'Level-headed son Michael Bluth takes over family affairs after his father is imprisoned.',
+            'Language' => 'English',
+            'Country' => 'United States',
+            'Awards' => 'Nominated for 6 Primetime Emmys.',
+            'Poster' => 'https://m.media-amazon.com/images/M/tv_poster.jpg',
+            'Type' => 'series',
+            'totalSeasons' => '5',
+            'imdbRating' => '8.7',
+            'imdbVotes' => '156,000',
+            'Metascore' => 'N/A',
+            'Ratings' => [
+                ['Source' => 'Internet Movie Database', 'Value' => '8.7/10'],
+                ['Source' => 'Rotten Tomatoes', 'Value' => '91%'],
+            ],
+        ];
+    }
+
+    /**
+     * [S-omdb-002] omdb-022: the episode-id stance, made explicit and
+     * pinned. supportedMediaTypes() advertises ['movie','series'] only,
+     * and getDetails() deliberately has NO Type gate: OMDb serves a
+     * well-formed body for an episode tt id too, and the map treats it
+     * like any other body — the episode's OWN title, air year and runtime
+     * are emitted as if it were a work-level record, while the
+     * episode-only members (Series, Season, Episode) never cross the
+     * boundary. Id routing is the host resolver's contract: the host
+     * consults this source for media items, which are movies and series,
+     * so the absence of a gate is a stance, not an oversight. This pin
+     * makes any future Type gate a visible decision, not silent drift.
+     */
+    public function test_getDetails_maps_episode_bodies_with_no_type_gate(): void
+    {
+        $plugin = $this->makeConfiguredPluginWithDetails(self::episodeEnvelope());
+
+        $result = $plugin->getDetails('tt0959621');
+
+        $this->assertSame(['imdb' => 'tt0959621'], $result['external_ids']);
+        $this->assertSame('Seven Thirty-Seven', $result['title']);
+        $this->assertSame(2008, $result['year'], 'an episode air year is a bare 4-digit year and maps');
+        $this->assertSame(47, $result['runtime']);
+        $this->assertSame('TV-MA', $result['official_rating']);
+        $this->assertSame(
+            [['source' => 'imdb', 'score' => 9.4]],
+            $result['ratings'],
+            'a real episode body carries imdbRating only — no Ratings array, so no rt leg'
+        );
+
+        // Episode-only members are not part of the wire surface.
+        foreach (['Series', 'Season', 'Episode', 'Type', 'totalSeasons'] as $foreign) {
+            $this->assertArrayNotHasKey($foreign, $result);
+        }
+    }
+
+    /**
+     * A real OMDb episode body (Breaking Bad S02E01, tt0959621): what an
+     * episode tt id looks like on the wire — no Ratings array, and the
+     * episode-only Series/Season/Episode members.
+     *
+     * @return array<string, mixed>
+     */
+    private static function episodeEnvelope(): array
+    {
+        return [
+            'Response' => 'True',
+            'Title' => 'Seven Thirty-Seven',
+            'Year' => '2008',
+            'Rated' => 'TV-MA',
+            'Released' => '22 Feb 2009',
+            'Runtime' => '47 min',
+            'Genre' => 'Crime, Drama, Thriller',
+            'Director' => 'Andrew Stanton',
+            'Writer' => 'Vince Gilligan',
+            'Actors' => 'Bryan Cranston, Anna Gunn, Aaron Paul',
+            'Plot' => "Disgruntled over his father's diagnosis, Walt decides to take action.",
+            'Language' => 'English',
+            'Country' => 'United States',
+            'Awards' => 'N/A',
+            'Series' => 'Breaking Bad',
+            'Season' => '2',
+            'Episode' => '1',
+            'Type' => 'episode',
+            'imdbRating' => '9.4',
+            'imdbVotes' => '3,900',
+        ];
+    }
+
     // -------------------------------------------------------------------------
     // getImages() returns poster URLs when available
     // -------------------------------------------------------------------------
